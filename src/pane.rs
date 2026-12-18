@@ -1,0 +1,1169 @@
+//! The strip as a pane of liquid glass over the live screen.
+use std::cell::Cell;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
+
+use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+use windows::core::w;
+use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Graphics::Dwm::DwmFlush;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VIRTUAL_KEY, VK_LBUTTON, VK_RBUTTON};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetCursorPos, GetSystemMetrics, SM_CXDRAG, SM_CYDRAG, SM_SWAPBUTTON, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+    SetWindowPos, FindWindowW, HWND_TOPMOST, IsWindowVisible, SWP_NOMOVE,
+};
+use winit::application::ApplicationHandler;
+use winit::dpi::{PhysicalPosition, PhysicalSize};
+use winit::event::{ElementState, MouseButton, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, DeviceEvents, EventLoop, EventLoopProxy};
+use winit::platform::windows::{CornerPreference, WindowAttributesExtWindows};
+use winit::window::{Window, WindowId, WindowLevel};
+
+use windows::Win32::System::StationsAndDesktops::{CloseDesktop, DESKTOP_CONTROL_FLAGS, DESKTOP_READOBJECTS, OpenInputDesktop};
+
+use crate::graphics;
+use crate::log;
+use crate::glass::{self, Gpu, INSET, MARGIN, Renderer, live, snip};
+use crate::menu::{self, Action};
+use crate::placement::{self, Grab, Hooks, Monitor, Saved};
+use crate::sensors::{Readings, Sampler};
+use crate::strip::{self, Ink, Level, Piece, Settings, Shape};
+
+enum Wake {
+    /// A drag ended.
+    Moved,
+    /// Screens, resolution or taskbar changed.
+    Displays,
+    Backdrop,
+    Readings(Readings),
+    /// Something was chosen in the tray icon's menu.
+    Menu,
+    /// The graphics device is gone.
+    Lost(String),
+}
+
+/// A second lost device falls back to wgpu; `history` as `lost_restart`'s.
+fn try_d3d11(history: &str) -> bool {
+    history.split(',').filter(|s| !s.is_empty()).count() < 2
+}
+
+/// Restarts allowed for a lost graphics device, and over how many seconds.
+const LOST_TRIES: usize = 3;
+const LOST_WINDOW: u64 = 600;
+
+/// `history`: when earlier copies restarted for a lost device (seconds, comma
+/// separated). The history to hand on if one more restart is allowed, else
+/// None: the device keeps failing and restarting would only loop.
+fn lost_restart(history: &str, now: u64) -> Option<String> {
+    let mut times: Vec<u64> = history
+        .split(',')
+        .filter_map(|t| t.parse().ok())
+        .filter(|&t| now.saturating_sub(t) < LOST_WINDOW)
+        .collect();
+    if times.len() >= LOST_TRIES {
+        return None;
+    }
+    times.push(now);
+    Some(times.iter().map(u64::to_string).collect::<Vec<_>>().join(","))
+}
+
+struct Pane {
+    window: Arc<Window>,
+    gpu: Renderer,
+    capture: Option<live::Capture>,
+    frame: Vec<u8>,
+    /// A snip held the backdrop: what is held may show the strip itself.
+    snipped: bool,
+    /// Forced reads in a row that brought nothing (see `stuck`).
+    missed: u32,
+    /// Readings in a row that found the capture thread hung.
+    quiet: u32,
+    /// The screen of the frozen picture: corner and size.
+    frozen_on: Option<[i32; 4]>,
+    /// Something full screen is in front: the screen is not being copied.
+    still: bool,
+    scale: f32,
+    /// What the last full redraw used, so a move or new pixels need no layout.
+    drawn: Option<Drawn>,
+}
+
+#[derive(Clone, Copy)]
+struct Drawn {
+    scale: f32,
+    look: glass::Look,
+    screen: [i32; 4],
+}
+
+/// The left button is down on the glass: a click, or a drag once it moves.
+struct Press {
+    cursor: (i32, i32),
+    grab: Grab,
+    /// Read once at the press, not at every step.
+    screens: Vec<Monitor>,
+    moving: bool,
+}
+
+/// Shortest time between two drag steps: about one refresh at 144 Hz. Mouse
+/// moves come far more often, and each step draws a frame.
+const STEP: Duration = Duration::from_millis(6);
+
+struct App {
+    settings: Settings,
+    path: PathBuf,
+    look: glass::Look,
+    /// When win-glass's settings file was last written.
+    dock: Option<SystemTime>,
+    /// The taskbar's theme when the dock's settings were last taken up.
+    light: bool,
+    unlock: Option<HANDLE>,
+    font: fontdue::Font,
+    readings: Readings,
+    pane: Option<Pane>,
+    /// The glass window did open.
+    started: bool,
+    moved: bool,
+    /// A drag is in progress: the window is the user's to place.
+    dragging: bool,
+    /// Width of the see-through margin, for the drag limits.
+    inset: Rc<Cell<i32>>,
+    press: Option<Press>,
+    /// When the last drag step was drawn, and a cursor spot still to draw.
+    stepped: Instant,
+    pending: Option<(i32, i32)>,
+    proxy: EventLoopProxy<Wake>,
+    /// `--shot`: save a frame shortly after the second readings, then exit.
+    shot: Option<(Option<Instant>, PathBuf)>,
+    /// `GLASSSTAT_DUMP`: when and where to save one live frame.
+    dump_at: Option<(Instant, PathBuf)>,
+}
+
+/// Paints the pieces (placed from the glass's corner) into `buf`, RGBA of `size`.
+fn ink(font: &fontdue::Font, pieces: &[Piece], scale: f32, light: bool, size: (u32, u32), buf: &mut [u8]) {
+    let px = 13.0 * scale;
+    let inset = INSET * scale;
+    for piece in pieces {
+        let rgb = match piece.ink {
+            Ink::Label => [120, 200, 255],
+            Ink::Value(Level::Normal) => [255, 255, 255],
+            Ink::Value(Level::High) => [255, 176, 48],
+            Ink::Value(Level::Critical) => [255, 80, 80],
+        };
+        let mut x = inset + piece.x;
+        let baseline = inset + piece.y + px * 0.35;
+        for ch in piece.text.chars() {
+            let (m, bitmap) = font.rasterize(ch, px);
+            let left = (x + m.xmin as f32).round() as i32;
+            let top = (baseline - m.height as f32 - m.ymin as f32).round() as i32;
+            for (i, &a) in bitmap.iter().enumerate() {
+                let (gx, gy) = (left + (i % m.width) as i32, top + (i / m.width) as i32);
+                if a == 0 || gx < 0 || gy < 0 || gx >= size.0 as i32 || gy >= size.1 as i32 {
+                    continue;
+                }
+                let at = (gy as usize * size.0 as usize + gx as usize) * 4;
+                let ink = &mut buf[at..at + 4];
+                let a = a.max(ink[3]);
+                ink.copy_from_slice(&[rgb[0], rgb[1], rgb[2], a]);
+            }
+            x += m.advance_width;
+        }
+    }
+    if light {
+        halo(buf, size, (1.7 * scale).max(1.0));
+    }
+}
+
+/// A soft dark rim `radius` px wide around the text, so that the white text
+/// still reads where the light look's glass is bright. Straight alpha, RGBA.
+fn halo(buf: &mut [u8], (w, h): (u32, u32), radius: f32) {
+    let (w, h) = (w as i32, h as i32);
+    let text: Vec<u8> = buf.chunks_exact(4).map(|p| p[3]).collect();
+    let r = radius.ceil() as i32;
+    // full strength next to the text, fading to nothing just past the radius
+    let spread: Vec<(i32, i32, f32)> = (-r..=r)
+        .flat_map(|y| (-r..=r).map(move |x| (x, y)))
+        .filter_map(|(x, y)| {
+            let weight = (radius + 1.0 - ((x * x + y * y) as f32).sqrt()).min(1.0);
+            (weight > 0.0).then_some((x, y, weight))
+        })
+        .collect();
+    let mut rim = vec![0.0f32; text.len()];
+    for (at, &a) in text.iter().enumerate().filter(|(_, a)| **a > 0) {
+        let (gx, gy) = (at as i32 % w, at as i32 / w);
+        for &(x, y, weight) in &spread {
+            let (x, y) = (gx + x, gy + y);
+            if x >= 0 && y >= 0 && x < w && y < h {
+                let to = &mut rim[(y * w + x) as usize];
+                // thin strokes have faint edges: lift them so the rim stays even
+                *to = to.max((f32::from(a) / 255.0 * 1.5).min(1.0) * weight * 0.85);
+            }
+        }
+    }
+    for (p, under) in buf.chunks_exact_mut(4).zip(rim) {
+        if under == 0.0 {
+            continue;
+        }
+        let over = f32::from(p[3]) / 255.0;
+        let out = over + under * (1.0 - over);
+        for c in &mut p[..3] {
+            *c = (f32::from(*c) * over / out).round() as u8;
+        }
+        p[3] = (out * 255.0).round() as u8;
+    }
+}
+
+impl App {
+    fn open(&self, el: &ActiveEventLoop) -> Option<Pane> {
+        let attrs = Window::default_attributes()
+            .with_title("GlassStat")
+            .with_decorations(false)
+            .with_resizable(false)
+            .with_visible(false)
+            .with_active(false)
+            .with_skip_taskbar(true)
+            .with_corner_preference(CornerPreference::DoNotRound)
+            .with_position(PhysicalPosition::new(self.settings.x, self.settings.y))
+            .with_inner_size(PhysicalSize::new(600, 40));
+        let window = Arc::new(el.create_window(attrs).ok()?);
+        // without this the glass would bend its own picture
+        if !live::exclude(&window, true) {
+            return None;
+        }
+        let hwnd = live::hwnd(&window)?;
+        snip::no_title_bar(hwnd);
+        snip::install(hwnd);
+        let inset = self.inset.clone();
+        let (moved, changed) = (self.proxy.clone(), self.proxy.clone());
+        placement::subclass(
+            hwnd,
+            Hooks {
+                inset: Box::new(move || inset.get()),
+                display_changed: Box::new(move || {
+                    let _ = changed.send_event(Wake::Displays);
+                }),
+                move_ended: Box::new(move || {
+                    let _ = moved.send_event(Wake::Moved);
+                }),
+            },
+        );
+        let scale = window.scale_factor() as f32;
+        let lost = self.proxy.clone();
+        let d3d = if self.settings.d3d11 && try_d3d11(&std::env::var("GLASSSTAT_LOST").unwrap_or_default()) {
+            let tell = self.proxy.clone();
+            let made = glass::d3d::D3d::new(&window, self.settings.graphics, move |why| {
+                let _ = tell.send_event(Wake::Lost(why));
+            });
+            made.map_err(|e| log::write(&format!("direct3d 11 not available, using wgpu: {e}"))).ok()
+        } else {
+            None
+        };
+        let gpu = match d3d {
+            Some(g) => Renderer::D3d(g),
+            None => Renderer::Wgpu(Gpu::new(window.clone(), move |why| {
+                let _ = lost.send_event(Wake::Lost(why));
+            })?),
+        };
+        log::write(&format!("renderer {}", gpu.name()));
+        Some(Pane {
+            window,
+            gpu,
+            capture: None,
+            frame: Vec::new(),
+            snipped: false,
+            missed: 0,
+            quiet: 0,
+            frozen_on: None,
+            still: false,
+            scale,
+            drawn: None,
+        })
+    }
+
+    /// Fit the window to the text, then draw what changed. `force`: the window
+    /// moved or was uncovered, so draw even if nothing else changed.
+    fn redraw(&mut self, force: bool, new_text: bool) {
+        // switched off: nothing is captured or drawn
+        if !self.settings.on && self.shot.is_none() {
+            if let Some(p) = &mut self.pane {
+                (p.capture, p.drawn) = (None, None);
+            }
+            return;
+        }
+        let Some(p) = &mut self.pane else { return };
+        let _time = log::stage("redraw");
+        let mut text_due = new_text;
+        let font = &self.font;
+        let screens = placement::monitors();
+        let now = window_rect(&p.window);
+        let inset_now = self.inset.get();
+        let glass_now = [now[0] + inset_now, now[1] + inset_now, now[2] - inset_now, now[3] - inset_now];
+        // the screen it belongs to; during a drag, the one it is over
+        let screen_of = match &self.settings.saved {
+            Some(saved) if !self.dragging => saved.target(&screens),
+            _ => placement::holding(glass_now, &screens),
+        };
+        let (dpi, work) = screen_of.map_or((f64::from(p.scale), None), |m| (m.scale, Some(m.work)));
+        // screen scale times the chosen size, but never more than fits
+        let size = work.map_or(self.settings.size, |work| {
+            let measure = |t: &str| {
+                t.chars().map(|c| font.metrics(c, 13.0).advance_width).sum::<f32>()
+            };
+            let (cw, ch, _) = strip::layout(&self.readings, &self.settings, &measure, 1.0);
+            let content = (cw + 2.0 * INSET, ch + 2.0 * INSET);
+            placement::fit_scale(self.settings.size, content, work, dpi)
+        });
+        let scale = dpi as f32 * size;
+        let measure = |t: &str| {
+            t.chars().map(|c| font.metrics(c, 13.0 * scale).advance_width).sum::<f32>()
+        };
+        let (cw, ch, pieces) = strip::layout(&self.readings, &self.settings, &measure, scale);
+        let w = (cw + 2.0 * INSET * scale).ceil() as u32;
+        let h = (ch + 2.0 * INSET * scale).round() as u32;
+        // the strip is a pill as the dock is; the taller shapes get its flyouts' corners
+        let mut look = self.look;
+        if self.settings.shape != Shape::Strip {
+            look[18] = (18.0 * scale / (cw.min(ch) / 2.0)).clamp(0.05, 1.0);
+        }
+        look[20] = glass::strip_look(look[20], self.settings.frosted);
+        if self.settings.frosted {
+            // no bend, no colour split, well blurred
+            (look[0], look[2], look[3], look[4]) = (0.0, 0.0, 0.85, 0.9);
+        }
+        // behind a game or a full-screen video, do not copy the screen at all
+        let still = self.shot.is_none()
+            && self.settings.graphics == graphics::AUTO
+            && live::hwnd(&p.window).is_some_and(graphics::full_screen_on);
+        let stilled = still != p.still;
+        if stilled {
+            log::write(&format!("full screen in front: {still}"));
+            (p.still, p.capture) = (still, None);
+            p.frame.clear();
+        }
+        if (p.capture.is_none() && !still) || p.gpu.size() != (w, h) || stilled {
+            let _ = p.window.request_inner_size(PhysicalSize::new(w, h));
+            p.gpu.resize(w, h);
+            // as the dock clips: barely larger than the glass, on its own curve
+            let inset = (INSET * scale).round() as i32;
+            let (gw, gh) = (w as i32 - 2 * inset, h as i32 - 2 * inset);
+            let round = gw.min(gh) as f32 / 2.0 * look[18];
+            live::set_corner(look[17]);
+            let outline = [inset - 1, inset - 1, gw + 3, gh + 3];
+            live::clip(&p.window, Some((outline, round as i32 + 1)));
+            // kept over a change of size: it holds the whole display
+            p.frame.clear();
+            if still {
+                let m = 2 * MARGIN as u32;
+                p.gpu.backdrop(&[24, 22, 20, 255].repeat(((w + m) * (h + m)) as usize));
+            } else {
+                p.capture = live::Capture::new_on(w as i32 + 2 * MARGIN, h as i32 + 2 * MARGIN, p.gpu.takes_textures());
+            }
+            text_due = true;
+        }
+        let inset = (INSET * scale).round() as i32;
+        self.inset.set(inset);
+        let glass = (w as i32 - 2 * inset, h as i32 - 2 * inset);
+        // held to a side, or back to its saved place: a change of shape or
+        // screen never leaves it outside
+        if !self.dragging
+            && let Some(work) = work
+        {
+            let target = if self.settings.held() {
+                let gap = (strip::MARGIN_TO_EDGE as f64 * dpi).round() as i32;
+                Some(strip::place(self.settings.anchor, work, glass, gap))
+            } else if let Some(saved) = &self.settings.saved {
+                saved.resolve(&screens, glass)
+            } else {
+                // first run: keep the old position, inside the screen
+                let (x, y) = (self.settings.x + inset, self.settings.y + inset);
+                Some(placement::clamp([x, y, x + glass.0, y + glass.1], &screens))
+            };
+            if let Some((x, y)) = target {
+                let to = PhysicalPosition::new(x - inset, y - inset);
+                if p.window.outer_position().is_ok_and(|now| now != to) {
+                    p.window.set_outer_position(to);
+                }
+                if self.settings.saved.is_none() {
+                    let rect = [x, y, x + glass.0, y + glass.1];
+                    self.settings.saved = Saved::capture(rect, &screens);
+                }
+            }
+        }
+        let Ok(at) = p.window.inner_position() else { return };
+        let force = force || p.frame.is_empty();
+        // dragged, it moves over one picture of the screen, as the dock does
+        let screen = p.window.current_monitor().map(|m| {
+            let (o, s) = (m.position(), m.size());
+            [o.x, o.y, s.width as i32, s.height as i32]
+        });
+        if self.dragging
+            && let Some(m) = screen
+        {
+            freeze_on(p, m);
+        }
+        // a snip makes the strip visible: reading now would show it inside itself
+        let held = snip::active() && !p.frame.is_empty();
+        let fresh = !held && !p.gpu.frozen() && {
+            let again = std::mem::take(&mut p.snipped) || p.frame.is_empty();
+            let got = take_backdrop(p, (at.x - MARGIN, at.y - MARGIN), again);
+            if again && desktop_reachable() && stuck(&mut p.missed, got) {
+                self.unstick();
+                return;
+            }
+            got
+        };
+        p.snipped |= held;
+        if text_due {
+            let size = p.gpu.size();
+            let mut buf = vec![0u8; (size.0 * size.1 * 4) as usize];
+            ink(&self.font, &pieces, scale, self.look[20] > 1.5, size, &mut buf);
+            p.gpu.ink(&buf);
+        }
+        if fresh || text_due || force {
+            let [mx, my, mw, mh] = screen.unwrap_or([0, 0, 1920, 1080]);
+            // the shader places a frozen picture from its screen's corner
+            let (ox, oy) = if p.gpu.frozen() { (mx, my) } else { (0, 0) };
+            let origin = [(at.x - ox) as f32, (at.y - oy) as f32];
+            p.gpu.globals(origin, [mw as f32, mh as f32], scale, look);
+            p.gpu.draw();
+            dump_due(&mut self.dump_at, &mut p.gpu);
+        }
+        p.drawn = Some(Drawn { scale, look, screen: screen.unwrap_or([0, 0, 1920, 1080]) });
+    }
+
+    /// New pixels behind a window at rest: read them and draw, with no layout.
+    fn fresh_backdrop(&mut self) {
+        let _time = log::stage("backdrop");
+        // dragged, the glass shows the picture taken at the start
+        if self.dragging {
+            return;
+        }
+        let light = self.pane.as_ref().is_some_and(|p| {
+            !self.dragging && !p.still && !p.gpu.frozen() && p.capture.is_some() && !p.frame.is_empty()
+        });
+        let (true, Some(p)) = (light, &mut self.pane) else { return self.redraw(false, false) };
+        let Some(d) = p.drawn else { return self.redraw(false, false) };
+        if snip::active() {
+            p.snipped = true;
+            return;
+        }
+        let Ok(at) = p.window.inner_position() else { return };
+        let again = std::mem::take(&mut p.snipped);
+        let fresh = take_backdrop(p, (at.x - MARGIN, at.y - MARGIN), again);
+        if fresh {
+            let origin = [at.x as f32, at.y as f32];
+            p.gpu.globals(origin, [d.screen[2] as f32, d.screen[3] as f32], d.scale, d.look);
+            p.gpu.draw();
+            dump_due(&mut self.dump_at, &mut p.gpu);
+        }
+    }
+
+    /// One step of a drag: draw the glass as it will look at the new spot,
+    /// wait for the GPU, then move the window (`tests/drag_lag.py` measures how
+    /// far the picture is from the window).
+    fn step(&mut self, cursor: (i32, i32)) {
+        let _time = log::stage("drag step");
+        self.stepped = Instant::now();
+        self.pending = None;
+        let (Some(p), Some(press)) = (&mut self.pane, &self.press) else { return };
+        let Some(d) = p.drawn else { return };
+        let Some(hwnd) = live::hwnd(&p.window) else { return };
+        let (Ok(outer), Ok(inner)) = (p.window.outer_position(), p.window.inner_position()) else {
+            return;
+        };
+        let size = p.window.outer_size();
+        let inset = self.inset.get();
+        let r = press.grab.drag(cursor, (size.width as i32, size.height as i32), inset, &press.screens);
+        if (r[0], r[1]) == (outer.x, outer.y) {
+            return;
+        }
+        let glass = [r[0] + inset, r[1] + inset, r[2] - inset, r[3] - inset];
+        let screen = placement::screen_of(glass).unwrap_or(d.screen);
+        freeze_on(p, screen);
+        let at = (inner.x - outer.x + r[0], inner.y - outer.y + r[1]);
+        let (ox, oy) = if p.gpu.frozen() { (screen[0], screen[1]) } else { (0, 0) };
+        let origin = [(at.0 - ox) as f32, (at.1 - oy) as f32];
+        p.gpu.globals(origin, [screen[2] as f32, screen[3] as f32], d.scale, d.look);
+        // wait for the screen's next composition first: the frame drawn now and
+        // the move made after it then land in the same one
+        // the screen's own refresh, then the compositor's: with screens of
+        // different rates the compositor's alone is not the strip's screen's
+        graphics::wait_vblank(hwnd);
+        let _ = unsafe { DwmFlush() };
+        p.gpu.draw();
+        p.gpu.wait();
+        let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
+        let _ = unsafe { SetWindowPos(hwnd, None, r[0], r[1], 0, 0, flags) };
+        (self.settings.x, self.settings.y) = (r[0], r[1]);
+    }
+
+    /// Test hook (`GLASSSTAT_DRAG_STEPS`): drag the window along a path by the
+    /// steps a real drag takes, without any mouse input, log each step's time
+    /// (`GLASSSTAT_TIMING`) and exit.
+    fn drag_steps(&mut self, el: &ActiveEventLoop) {
+        let Some(p) = &self.pane else { return };
+        let r = window_rect(&p.window);
+        let c = ((r[0] + r[2]) / 2, (r[1] + r[3]) / 2);
+        let grab = Grab::new(c, r);
+        self.press = Some(Press { cursor: c, grab, screens: placement::monitors(), moving: true });
+        self.dragging = true;
+        let number = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<i32>().ok());
+        // quick swings back and forth, as a hand shakes a window
+        let pace = number("GLASSSTAT_DRAG_PACE").unwrap_or(4).max(1);
+        let half = (320 / pace).max(1);
+        for i in 0..number("GLASSSTAT_DRAG_STEPS").unwrap_or(180).max(180) {
+            let k = i % (2 * half);
+            let dx = pace * if k < half { k } else { 2 * half - k };
+            let t = Instant::now();
+            self.step((c.0 + dx, c.1 + i % 3));
+            // to be measured by a screen capture, it must be in the captures
+            if i == 1
+                && std::env::var_os("GLASSSTAT_DRAG_SEEN").is_some()
+                && let Some(p) = &self.pane
+            {
+                live::exclude(&p.window, false);
+            }
+            timing("step", t);
+            std::thread::sleep(Duration::from_millis(8));
+        }
+        self.press = None;
+        self.thaw();
+        el.exit();
+    }
+
+    /// The pointer moved with the button down on the glass.
+    fn pointer_moved(&mut self) {
+        let Some(press) = &mut self.press else { return };
+        let Some(cursor) = cursor() else { return };
+        // the release went elsewhere (the capture was taken away)
+        if abandoned(true, left_held()) {
+            return self.released();
+        }
+        if !press.moving {
+            let threshold = unsafe { (GetSystemMetrics(SM_CXDRAG), GetSystemMetrics(SM_CYDRAG)) };
+            if !placement::beyond(threshold, press.cursor, cursor) {
+                return;
+            }
+            // only now, not at a mere click, the picture of the screen is taken
+            press.moving = true;
+            self.dragging = true;
+        }
+        if self.stepped.elapsed() >= STEP {
+            self.step(cursor);
+        } else {
+            self.pending = Some(cursor);
+        }
+    }
+
+    /// The left button is up: a click does nothing, a drag ends.
+    fn released(&mut self) {
+        let Some(press) = self.press.take() else { return };
+        if let Some(c) = self.pending.take() {
+            self.press = Some(press);
+            self.step(c);
+            self.press.take();
+        } else if !press.moving {
+            return;
+        }
+        let _ = self.proxy.send_event(Wake::Moved);
+    }
+
+    /// Back to the live screen after a drag.
+    fn thaw(&mut self) {
+        self.dragging = false;
+        if let Some(p) = &mut self.pane
+            && p.gpu.frozen()
+        {
+            p.gpu.thaw();
+            p.frame.clear();
+            if let Some(c) = &mut p.capture {
+                c.pause(false);
+            }
+        }
+    }
+
+    /// "Always on top" again: any later topmost window (the taskbar, the dock,
+    /// another pinned app) lands above the strip. Not while a menu is open,
+    /// which the strip would cover.
+    /// No picture comes from behind the window: the glass would keep showing
+    /// an old one. A new copy starts capture afresh, a few times at most.
+    fn unstick(&mut self) {
+        log::write(&format!("no picture from behind the strip: {}", live::diagnose()));
+        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs();
+        let history = std::env::var("GLASSSTAT_STUCK").unwrap_or_default();
+        if let Some(history) = lost_restart(&history, now) {
+            self.moved = true;
+            self.save();
+            if crate::restart_with("GLASSSTAT_STUCK", &history) {
+                std::process::exit(0);
+            }
+        }
+    }
+
+    fn stay_on_top(&self) {
+        let Some(hwnd) = self.pane.as_ref().and_then(|p| live::hwnd(&p.window)) else { return };
+        let menu = unsafe { FindWindowW(w!("#32768"), None).is_ok_and(|m| IsWindowVisible(m).as_bool()) };
+        if self.settings.on && raises(self.settings.topmost, self.dragging, menu) {
+            let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+            let _ = unsafe { SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags) };
+        }
+    }
+
+    /// Take up the dock's settings again if they were saved.
+    fn follow_dock(&mut self) {
+        let Some(path) = dock_settings() else { return };
+        let stamp = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+        let light = windows_is_light();
+        if stamp == self.dock && light == self.light {
+            return;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else { return };
+        (self.dock, self.light) = (stamp, light);
+        self.look = glass::look(&text, light);
+        // the corners may have changed: clip and capture again
+        if let Some(p) = &mut self.pane {
+            p.capture = None;
+        }
+    }
+
+    /// Stacking and click-through, then a redraw with the new choices.
+    fn apply(&mut self) {
+        if let Some(p) = &mut self.pane {
+            p.capture = None;
+        }
+        crate::tray::set_shown(self.settings.on);
+        if let Some(p) = &self.pane {
+            p.window.set_visible(self.settings.on || self.shot.is_some());
+        }
+        if let Some(p) = &self.pane {
+            p.window.set_window_level(if self.settings.topmost {
+                WindowLevel::AlwaysOnTop
+            } else {
+                WindowLevel::Normal
+            });
+            // last, as winit rewrites the style when the level changes
+            if let Some(hwnd) = live::hwnd(&p.window) {
+                crate::set_strip_style(hwnd, self.settings.click_through);
+            }
+        }
+        self.redraw(true, true);
+    }
+
+    fn picked(&mut self, el: &ActiveEventLoop, action: Action) {
+        match action {
+            Action::Exit => {
+                // ticks made before Exit are kept
+                self.moved = true;
+                self.save();
+                el.exit();
+            }
+            Action::Restart => {
+                self.moved = true;
+                self.save();
+                el.exit();
+            }
+            Action::Changed => {
+                self.moved = true;
+                self.apply();
+                self.save();
+            }
+            Action::None => {}
+        }
+    }
+
+    /// In Auto, a screen driven by the other GPU wants a new copy drawing on it.
+    fn follow_screen(&mut self, el: &ActiveEventLoop) {
+        let s = &self.settings;
+        let (x, y) = graphics::spot(s.x, s.y, s.saved.as_ref(), &placement::monitors());
+        let wanted = graphics::driver_at(s.graphics, x, y);
+        let loaded = std::env::var("VK_LOADER_DRIVERS_SELECT").unwrap_or_default();
+        if graphics::needs_restart(wanted, &loaded) && crate::restart() {
+            self.picked(el, Action::Restart);
+        }
+    }
+
+    fn save(&mut self) {
+        if std::mem::take(&mut self.moved) {
+            let _ = std::fs::write(&self.path, self.settings.write());
+        }
+    }
+}
+
+impl ApplicationHandler<Wake> for App {
+    fn resumed(&mut self, el: &ActiveEventLoop) {
+        el.listen_device_events(DeviceEvents::Never);
+        if self.pane.is_some() {
+            return;
+        }
+        self.pane = self.open(el);
+        if self.pane.is_none() {
+            return el.exit();
+        }
+        self.started = true;
+        self.redraw(true, true);
+        self.apply();
+    }
+
+    fn user_event(&mut self, el: &ActiveEventLoop, wake: Wake) {
+        match wake {
+            Wake::Menu => {
+                if let Some((action, mut settings)) = crate::tray::take() {
+                    // the strip knows where it is better than the file does
+                    (settings.x, settings.y) = (self.settings.x, self.settings.y);
+                    settings.saved = self.settings.saved.clone();
+                    self.settings = settings;
+                    self.picked(el, action);
+                }
+            }
+            Wake::Backdrop => {
+                let t = Instant::now();
+                self.fresh_backdrop();
+                timing("backdrop", t);
+            }
+            Wake::Moved => {
+                self.thaw();
+                if let Some(p) = &self.pane {
+                    let r = window_rect(&p.window);
+                    let i = self.inset.get();
+                    let glass = [r[0] + i, r[1] + i, r[2] - i, r[3] - i];
+                    self.settings.saved = Saved::capture(glass, &placement::monitors());
+                    (self.settings.x, self.settings.y) = (r[0], r[1]);
+                    self.moved = true;
+                }
+                self.save();
+                self.follow_screen(el);
+                self.redraw(true, true);
+            }
+            Wake::Lost(why) => {
+                log::write(&format!("graphics device lost: {why}"));
+                let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs();
+                let history = std::env::var("GLASSSTAT_LOST").unwrap_or_default();
+                let started = match lost_restart(&history, now) {
+                    Some(history) => crate::restart_with("GLASSSTAT_LOST", &history),
+                    // it keeps failing: go on as the plain strip, with no GPU
+                    None => crate::restart_with("GLASSSTAT_PLAIN", "1"),
+                };
+                if started {
+                    self.picked(el, Action::Restart);
+                }
+            }
+            Wake::Displays => {
+                self.follow_screen(el);
+                if let Some(p) = &mut self.pane {
+                    p.capture = None;
+                }
+                self.redraw(true, true);
+            }
+            Wake::Readings(r) => {
+                // the second sample, so that every rate has a value
+                if let Some((when, _)) = &mut self.shot
+                    && self.readings.mem_pct.is_some()
+                {
+                    when.get_or_insert(Instant::now() + Duration::from_millis(100));
+                }
+                self.readings = r;
+                // twice running, so that waking from sleep does not count
+                if let Some(p) = &mut self.pane {
+                    p.quiet = if p.capture.is_some() && live::stalled() { p.quiet + 1 } else { 0 };
+                    if p.quiet == 2 && desktop_reachable() {
+                        self.unstick();
+                    }
+                }
+                // switched off, only a second launch is listened for
+                if !self.settings.on && self.shot.is_none() {
+                    if crate::unlock_asked(self.unlock) {
+                        (self.settings.on, self.moved) = (true, true);
+                        self.apply();
+                        self.save();
+                    }
+                    return;
+                }
+                // test hook: the same text every run, to compare renderers
+                if self.shot.is_some() && std::env::var_os("GLASSSTAT_SHOT_FIXED").is_some() {
+                    self.readings = fixed_readings();
+                }
+                if crate::unlock_asked(self.unlock) && self.settings.click_through {
+                    self.settings.click_through = false;
+                    self.moved = true;
+                    self.apply();
+                }
+                // a release that never reached us (lock screen, UAC, Ctrl+Alt+Del)
+                // would leave the strip frozen and its readings stopped
+                if abandoned(self.press.is_some(), left_held()) {
+                    self.released();
+                }
+                self.save();
+                self.follow_dock();
+                self.stay_on_top();
+                if !self.dragging {
+                    self.redraw(false, true);
+                }
+                if std::env::var_os("GLASSSTAT_DRAG_STEPS").is_some() && self.readings.mem_pct.is_some() {
+                    self.drag_steps(el);
+                }
+            }
+        }
+    }
+
+    fn window_event(&mut self, el: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+        match event {
+            WindowEvent::CloseRequested => el.exit(),
+            WindowEvent::RedrawRequested => self.redraw(true, false),
+            // drawn here because a drag runs its own loop
+            WindowEvent::Moved(at) => {
+                let t = Instant::now();
+                // Windows also moves windows when a screen goes: only a drag is kept
+                if self.dragging {
+                    (self.settings.x, self.settings.y) = (at.x, at.y);
+                }
+                // our own drag step drew this spot before moving there
+                if self.press.as_ref().is_some_and(|p| p.moving) {
+                    return;
+                }
+                self.redraw(true, false);
+                timing("moved", t);
+            }
+            WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Left, .. } => {
+                self.released();
+            }
+            WindowEvent::CursorMoved { .. } => self.pointer_moved(),
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                if let Some(p) = &mut self.pane {
+                    (p.scale, p.capture) = (scale_factor as f32, None);
+                }
+                self.redraw(true, true);
+            }
+            WindowEvent::MouseInput { state: ElementState::Pressed, button, .. } => {
+                let Some(p) = &self.pane else { return };
+                if button == MouseButton::Left && self.settings.draggable() {
+                    // moved by hand, not by Windows' move loop: see `step`
+                    if let Some(c) = cursor() {
+                        let grab = Grab::new(c, window_rect(&p.window));
+                        let screens = placement::monitors();
+                        self.press = Some(Press { cursor: c, grab, screens, moving: false });
+                    }
+                } else if button == MouseButton::Right
+                    && let Some(hwnd) = live::hwnd(&p.window)
+                {
+                    let action = menu::show(hwnd, &mut self.settings);
+                    self.picked(el, action);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        if let Some(c) = self.pending {
+            let due = self.stepped + STEP;
+            if Instant::now() >= due {
+                self.step(c);
+            } else {
+                return el.set_control_flow(ControlFlow::WaitUntil(due));
+            }
+        }
+        let Some((Some(when), path)) = &self.shot else {
+            return el.set_control_flow(ControlFlow::Wait);
+        };
+        if Instant::now() < *when {
+            return el.set_control_flow(ControlFlow::WaitUntil(*when));
+        }
+        let path = path.clone();
+        // test hook: render the way a drag does, from one picture of the screen
+        self.dragging = std::env::var_os("GLASSSTAT_SHOT_DRAG").is_some();
+        self.redraw(true, true);
+        if let Some(p) = &mut self.pane {
+            let _ = p.gpu.dump(&path);
+        }
+        el.exit();
+    }
+
+    fn exiting(&mut self, _: &ActiveEventLoop) {
+        self.save();
+        self.pane = None;
+    }
+}
+
+/// While dragged the glass shows one picture of the screen it is over, as the
+/// dock does; taken again only when it crosses to another screen.
+fn freeze_on(p: &mut Pane, m: [i32; 4]) {
+    if p.still || (p.gpu.frozen() && p.frozen_on == Some(m)) {
+        return;
+    }
+    let mut all = Vec::new();
+    let Some(mut c) = live::Capture::new_on(m[2], m[3], p.gpu.takes_textures()) else { return };
+    let gpu = &mut p.gpu;
+    let mut frozen = false;
+    match c.take(m[0], m[1], &mut all, true, &mut |t| frozen = gpu.freeze_texture(t)) {
+        live::Got::Ram => {
+            gpu.freeze(&all, m[2] as u32, m[3] as u32);
+            frozen = true;
+        }
+        live::Got::Gpu | live::Got::Nothing => {}
+    }
+    drop(c);
+    if frozen {
+        p.frozen_on = Some(m);
+        if let Some(c) = &mut p.capture {
+            c.pause(true);
+        }
+    }
+}
+
+/// New pixels from behind the window, if any, handed to the renderer: as a
+/// texture when the capture stayed on the GPU, else from RAM.
+fn take_backdrop(p: &mut Pane, (x, y): (i32, i32), again: bool) -> bool {
+    let Pane { capture, gpu, frame, .. } = p;
+    let Some(c) = capture else { return false };
+    match c.take(x, y, frame, again, &mut |t| gpu.backdrop_texture(t)) {
+        live::Got::Ram => {
+            gpu.backdrop(frame);
+            true
+        }
+        live::Got::Gpu => {
+            // `frame` empty means "no backdrop yet" (a forced read each time):
+            // the pixels are on the GPU, so mark that there are some
+            if frame.is_empty() {
+                frame.push(0);
+            }
+            true
+        }
+        live::Got::Nothing => false,
+    }
+}
+
+/// Test hook (`GLASSSTAT_DUMP=<file>`): once, 6.5 s after start, the live
+/// frame as drawn, to show what a measurement ran over.
+fn dump_due(at: &mut Option<(Instant, PathBuf)>, gpu: &mut Renderer) {
+    if at.as_ref().is_some_and(|(when, _)| Instant::now() >= *when)
+        && let Some((_, path)) = at.take()
+    {
+        let _ = gpu.dump(&path);
+    }
+}
+
+/// Readings that never change, in every ink colour (normal, high, critical).
+fn fixed_readings() -> Readings {
+    Readings {
+        cpu_pct: Some(12.0),
+        cpu_ghz: Some(3.2),
+        mem_pct: Some(97.0),
+        gpu_pct: Some(85.0),
+        gpu_temp: Some(64.0),
+        gpu_mem_pct: Some(40.0),
+        disk_read: Some(1.5e6),
+        disk_write: Some(2.0e4),
+        net_down: Some(3.0e5),
+        net_up: Some(1.0e4),
+        uptime_secs: Some(200_000.0),
+        ..Readings::default()
+    }
+}
+
+/// Reads that must bring nothing, in a row, before the capture is given up on:
+/// each waits a quarter second, so a few seconds.
+const STUCK: u32 = 12;
+
+/// Count forced reads that brought nothing; true once, when it is time to act.
+fn stuck(missed: &mut u32, fresh: bool) -> bool {
+    *missed = if fresh { 0 } else { missed.saturating_add(1) };
+    *missed == STUCK
+}
+
+/// False on the lock screen or a UAC prompt, where nothing can be captured.
+fn desktop_reachable() -> bool {
+    unsafe {
+        let Ok(d) = OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS) else { return false };
+        let _ = CloseDesktop(d);
+        true
+    }
+}
+
+fn raises(topmost: bool, dragging: bool, menu_open: bool) -> bool {
+    topmost && !dragging && !menu_open
+}
+
+/// The physical button that acts as the left one (swapped for left-handers).
+fn left_key(swapped: bool) -> VIRTUAL_KEY {
+    if swapped { VK_RBUTTON } else { VK_LBUTTON }
+}
+
+/// Whether the left button is down now. Not `GetKeyState`: that is this
+/// thread's view, and stays "down" when the release went to another window.
+fn left_held() -> bool {
+    let key = left_key(unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0);
+    (unsafe { GetAsyncKeyState(i32::from(key.0)) }) < 0
+}
+
+/// A press on the glass whose button is no longer held: its release was lost.
+fn abandoned(pressed: bool, held: bool) -> bool {
+    pressed && !held
+}
+
+fn cursor() -> Option<(i32, i32)> {
+    let mut p = windows::Win32::Foundation::POINT::default();
+    unsafe { GetCursorPos(&mut p) }.ok().map(|()| (p.x, p.y))
+}
+
+/// With `GLASSSTAT_TIMING` set, how long a step took goes to stderr.
+fn timing(what: &str, since: Instant) {
+    if std::env::var_os("GLASSSTAT_TIMING").is_some() {
+        eprintln!("{what} {:.3} ms", since.elapsed().as_secs_f64() * 1e3);
+    }
+}
+
+/// The window's outer rectangle on the desktop.
+fn window_rect(window: &Window) -> [i32; 4] {
+    let at = window.outer_position().unwrap_or_default();
+    let size = window.outer_size();
+    [at.x, at.y, at.x + size.width as i32, at.y + size.height as i32]
+}
+
+/// Whether the taskbar's theme is light, read as win-glass reads it.
+fn windows_is_light() -> bool {
+    let (mut value, mut size) = (0u32, 4u32);
+    let read = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            w!("SystemUsesLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&raw mut value).cast()),
+            Some(&raw mut size),
+        )
+    };
+    read.is_ok() && value != 0
+}
+
+/// win-glass's settings file, found as win-glass finds it.
+fn dock_settings() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("WIN_GLASS_SETTINGS") {
+        return Some(p.into());
+    }
+    std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join(r"win-glass\settings.txt"))
+}
+
+/// False if glass cannot start here (the caller falls back to the plain strip).
+pub fn run(
+    settings: Settings,
+    path: PathBuf,
+    shot: Option<PathBuf>,
+    unlock: Option<HANDLE>,
+) -> bool {
+    let font = std::env::var_os("windir")
+        .map(|w| PathBuf::from(w).join(r"Fonts\seguisb.ttf"))
+        .and_then(|p| std::fs::read(p).ok())
+        .and_then(|b| fontdue::Font::from_bytes(b, fontdue::FontSettings::default()).ok());
+    let (Some(font), Ok(events)) = (font, EventLoop::<Wake>::with_user_event().build()) else {
+        return false;
+    };
+    let proxy = events.create_proxy();
+    live::set_waker(move || {
+        let _ = proxy.send_event(Wake::Backdrop);
+    });
+    // a --shot run is a test: it puts nothing in the tray
+    if shot.is_none() {
+        let proxy = events.create_proxy();
+        crate::tray::spawn(move || {
+            let _ = proxy.send_event(Wake::Menu);
+        });
+    }
+    // sensors on their own thread: a slow counter must not stall a drag
+    let proxy = events.create_proxy();
+    let (acpi, interval) = (settings.acpi_temp, settings.interval_ms);
+    std::thread::spawn(move || {
+        let Some(mut sampler) = Sampler::new(acpi) else { return };
+        std::thread::sleep(Duration::from_millis(200));
+        // off, the tick goes on (a second launch is heard by it) but reads nothing
+        let mut read = || if crate::tray::shown() { sampler.sample() } else { Readings::default() };
+        while proxy.send_event(Wake::Readings(read())).is_ok() {
+            std::thread::sleep(Duration::from_millis(u64::from(interval)));
+        }
+    });
+    let mut app = App {
+        look: glass::look("", false),
+        dock: None,
+        light: false,
+        unlock,
+        settings,
+        path,
+        font,
+        readings: Readings::default(),
+        pane: None,
+        started: false,
+        moved: false,
+        dragging: false,
+        inset: Rc::default(),
+        press: None,
+        stepped: Instant::now(),
+        pending: None,
+        proxy: events.create_proxy(),
+        shot: shot.map(|p| (None, p)),
+        dump_at: std::env::var_os("GLASSSTAT_DUMP").map(|f| (Instant::now() + Duration::from_millis(6500), f.into())),
+    };
+    app.follow_dock();
+    events.run_app(&mut app).is_ok() && app.started
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn white_text_gets_a_dark_rim() {
+        let mut buf = vec![0u8; 9 * 9 * 4];
+        buf[(4 * 9 + 4) * 4..][..4].copy_from_slice(&[255, 255, 255, 255]);
+        super::halo(&mut buf, (9, 9), 2.0);
+        let at = |x: usize, y: usize| &buf[(y * 9 + x) * 4..][..4];
+        assert_eq!(at(4, 4), [255, 255, 255, 255]);
+        assert_eq!(&at(5, 4)[..3], [0, 0, 0]);
+        assert!(at(5, 4)[3] > 180 && at(0, 0)[3] == 0);
+    }
+
+    #[test]
+    fn the_strip_is_raised_only_when_asked_and_not_over_a_menu() {
+        assert!(super::raises(true, false, false));
+        assert!(!super::raises(false, false, false) && !super::raises(true, true, false) && !super::raises(true, false, true));
+    }
+
+    #[test]
+    fn a_lost_release_ends_the_press() {
+        assert!(abandoned(true, false));
+        assert!(!abandoned(true, true));
+        assert!(!abandoned(false, false));
+    }
+
+    #[test]
+    fn a_capture_that_brings_nothing_is_acted_on_once() {
+        let mut missed = 0;
+        let acts: Vec<bool> = (0..30).map(|_| super::stuck(&mut missed, false)).collect();
+        assert_eq!(acts.iter().filter(|a| **a).count(), 1);
+        assert!(acts[super::STUCK as usize - 1]);
+        assert!(!super::stuck(&mut missed, true) && missed == 0);
+    }
+
+    #[test]
+    fn a_second_lost_device_falls_back_to_wgpu() {
+        assert!(super::try_d3d11("") && super::try_d3d11("1000"));
+        assert!(!super::try_d3d11("1000,1001"));
+    }
+
+    #[test]
+    fn a_lost_device_restarts_a_few_times_and_no_more() {
+        let mut history = String::new();
+        for now in [1000, 1001, 1002] {
+            history = lost_restart(&history, now).expect("allowed");
+        }
+        assert_eq!(history, "1000,1001,1002");
+        assert_eq!(lost_restart(&history, 1003), None);
+        // old ones are forgotten
+        assert_eq!(lost_restart(&history, 1000 + LOST_WINDOW).as_deref(), Some("1001,1002,1600"));
+    }
+
+    #[test]
+    fn swapped_buttons_watch_the_right_key() {
+        assert_eq!(left_key(false), VK_LBUTTON);
+        assert_eq!(left_key(true), VK_RBUTTON);
+    }
+}

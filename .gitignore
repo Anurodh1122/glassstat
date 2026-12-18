@@ -1,0 +1,6 @@
+target/
+__pycache__/
+docs/compare/
+*.log
+*.ini
+*.bmp

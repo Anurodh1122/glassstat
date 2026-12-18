@@ -1,0 +1,16 @@
+name: release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo build --release --locked
+      # the GPU tests and tests/*.py need a real graphics card and desktop: run those locally
+      - run: gh release create "$env:GITHUB_REF_NAME" target/release/glassstat.exe --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}

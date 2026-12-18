@@ -1,0 +1,1 @@
+AMDFamily17.bin from https://github.com/namazso/PawnIO.Modules release 0.2.12 (LGPL-2.1-or-later, see COPYING).

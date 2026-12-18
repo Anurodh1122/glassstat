@@ -1,0 +1,235 @@
+//! A small always-on-top stat strip for this laptop.
+#![cfg_attr(not(test), windows_subsystem = "windows")]
+
+mod cputemp;
+mod extra;
+mod fps;
+mod graphics;
+mod icon;
+mod install;
+mod log;
+mod glass;
+mod menu;
+mod pane;
+mod placement;
+mod plain;
+mod sensors;
+mod strip;
+mod tray;
+
+use std::path::PathBuf;
+
+use sensors::Sampler;
+use strip::Settings;
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+};
+use windows::Win32::System::Threading::{
+    CreateEventW, CreateMutexW, SetEvent, WaitForSingleObject,
+};
+use windows::Win32::UI::HiDpi::*;
+use windows::Win32::UI::Shell::{IsUserAnAdmin, ShellExecuteW};
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{HSTRING, w};
+
+pub fn settings_path() -> PathBuf {
+    std::env::var_os("GLASSSTAT_SETTINGS").map_or_else(
+        install::settings_path,
+        PathBuf::from,
+    )
+}
+
+pub fn load() -> Settings {
+    Settings::parse(&std::fs::read_to_string(settings_path()).unwrap_or_default())
+}
+
+/// A copy with redirected settings (a test) is its own single instance.
+fn object_name(base: &str) -> HSTRING {
+    let test = std::env::var_os("GLASSSTAT_SETTINGS").is_some();
+    HSTRING::from(if test { format!("{base}-test") } else { base.to_string() })
+}
+
+/// Signalled by a second launch, which also turns click-through off.
+fn unlock_event() -> Option<HANDLE> {
+    unsafe { CreateEventW(None, false, false, &object_name("glassstat-unlock")) }.ok()
+}
+
+/// Whether a second launch asked for the strip to take clicks again.
+pub fn unlock_asked(event: Option<HANDLE>) -> bool {
+    event.is_some_and(|e| unsafe { WaitForSingleObject(e, 0) } == WAIT_OBJECT_0)
+}
+
+/// The extended style the glass window needs, whatever winit last wrote:
+/// never activated, out of Alt+Tab, and click-through when asked.
+fn strip_style(current: u32, click_through: bool) -> u32 {
+    let pass = (WS_EX_TRANSPARENT | WS_EX_LAYERED).0;
+    let style = (current & !(pass | WS_EX_APPWINDOW.0)) | (WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW).0;
+    if click_through { style | pass } else { style }
+}
+
+pub fn set_strip_style(hwnd: HWND, click_through: bool) {
+    unsafe {
+        let now = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, strip_style(now, click_through) as isize);
+        // a layered window has to be told how opaque it is
+        if click_through {
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+        }
+    }
+}
+
+pub fn elevated() -> bool {
+    unsafe { IsUserAnAdmin() }.as_bool()
+}
+
+/// Starts a copy that takes over, with the same rights.
+pub fn restart() -> bool {
+    replacement().is_ok_and(|mut c| c.spawn().is_ok())
+}
+
+/// `restart`, with a variable set for the new copy.
+pub fn restart_with(name: &str, value: &str) -> bool {
+    replacement().is_ok_and(|mut c| c.env(name, value).spawn().is_ok())
+}
+
+fn replacement() -> std::io::Result<std::process::Command> {
+    let mut command = std::process::Command::new(std::env::current_exe()?);
+    command.arg("--replace");
+    Ok(command)
+}
+
+/// Starts an elevated copy that takes over; false if the prompt was refused.
+pub fn restart_as_admin() -> bool {
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let started = unsafe {
+        ShellExecuteW(
+            None,
+            w!("runas"),
+            &HSTRING::from(exe.as_os_str()),
+            w!("--replace"),
+            None,
+            SW_SHOWNOACTIVATE,
+        )
+    };
+    started.0 as usize > 32
+}
+
+/// The part of `hwnd`'s screen not covered by taskbars, and its scale.
+pub fn work_area(hwnd: HWND) -> Option<[i32; 4]> {
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    let found = unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool();
+    let r = info.rcWork;
+    found.then_some([r.left, r.top, r.right, r.bottom])
+}
+
+/// `--report <file>`: a few samples as text, with no window.
+fn report(path: &str) {
+    let Some(mut sampler) = Sampler::new(load().acpi_temp) else { return };
+    let mut out = format!("GlassStat {}\n", env!("CARGO_PKG_VERSION"));
+    for _ in 0..3 {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        out += &format!("{:?}\n", sampler.sample());
+    }
+    let _ = std::fs::write(path, out);
+    if elevated() {
+        fps::stop();
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).is_some_and(|a| a == "--version") {
+        println!("GlassStat {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+    if let [_, flag, path] = &args[..]
+        && flag == "--report"
+    {
+        return report(path);
+    }
+    match args.get(1).map(String::as_str) {
+        Some("--install") => return install::install(),
+        Some("--uninstall") => return install::uninstall(),
+        None if install::hand_over_to_task() => return,
+        _ => {}
+    }
+    let shot = match &args[..] {
+        [_, flag, file] if flag == "--shot" => Some(PathBuf::from(file)),
+        _ => None,
+    };
+    unsafe {
+        let event = unlock_event();
+        let replace = args.get(1).is_some_and(|a| a == "--replace");
+        let mut mutex = CreateMutexW(None, true, &object_name("glassstat-single"));
+        // the copy being replaced needs a moment to leave
+        for _ in 0..50 {
+            if !replace || GetLastError() != ERROR_ALREADY_EXISTS {
+                break;
+            }
+            if let Ok(m) = mutex {
+                let _ = CloseHandle(m);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            mutex = CreateMutexW(None, true, &object_name("glassstat-single"));
+        }
+        // an elevated copy's mutex cannot be opened: that is one running too
+        if mutex.is_err() || GetLastError() == ERROR_ALREADY_EXISTS {
+            if let Some(e) = event {
+                let _ = SetEvent(e);
+            }
+            return;
+        }
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        log::watch();
+        menu::dark_menus();
+        let (settings, path) = (load(), settings_path());
+        // Only the drawing GPU's Vulkan driver is loaded, and no add-on layers.
+        // Set before any thread exists.
+        let (sx, sy) = graphics::spot(settings.x, settings.y, settings.saved.as_ref(), &placement::monitors());
+        let driver = graphics::driver_at(settings.graphics, sx, sy);
+        match driver {
+            Some(only) => std::env::set_var("VK_LOADER_DRIVERS_SELECT", only),
+            None => std::env::remove_var("VK_LOADER_DRIVERS_SELECT"),
+        }
+        std::env::set_var("VK_LOADER_LAYERS_DISABLE", "~implicit~");
+        log::write(&format!(
+            "start {} driver={:?} glass={} graphics={} at {},{}",
+            env!("CARGO_PKG_VERSION"),
+            driver,
+            settings.glass,
+            settings.graphics,
+            settings.x,
+            settings.y
+        ));
+        // set after the graphics device kept getting lost (see `pane`)
+        let glass = settings.glass && std::env::var_os("GLASSSTAT_PLAIN").is_none();
+        if !(glass && pane::run(settings.clone(), path.clone(), shot, event)) {
+            let _ = plain::run(settings, path, event);
+        }
+        tray::remove();
+        if elevated() {
+            fps::stop();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_glass_window_keeps_its_styles() {
+        // what winit leaves behind after changing the window level
+        let winit = (WS_EX_APPWINDOW | WS_EX_TOPMOST).0;
+        let keep = (WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST).0;
+        let pass = (WS_EX_TRANSPARENT | WS_EX_LAYERED).0;
+        assert_eq!(strip_style(winit, false), keep);
+        assert_eq!(strip_style(winit, true), keep | pass);
+        assert_eq!(strip_style(keep | pass, false), keep);
+    }
+}
