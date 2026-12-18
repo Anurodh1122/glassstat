@@ -8,8 +8,16 @@ Native Rust, Direct3D 11 (Vulkan optional).
 *Each window is captured separately over a generated desktop and placed on one picture. FPS and CPU temperature need
 administrator rights and are not shown.*
 
-Built and tested on one laptop: ASUS TUF A15 (Ryzen 7 4800H, GTX 1660 Ti), Windows 11. Fan speeds need the ASUS
-driver, and CPU power and temperature paths are AMD-specific. Elsewhere, expect some entries to be missing or greyed.
+Works on Windows 11. Some readings depend on your hardware:
+
+| Reading | Needs |
+|---|---|
+| Fan speeds | an ASUS laptop |
+| CPU temperature | an AMD processor, administrator rights and PawnIO |
+| GPU temperature, clock and power | NVIDIA graphics |
+| CPU power | tested on AMD only |
+
+Tested on one ASUS laptop with an AMD processor and NVIDIA graphics. Reports from other PCs are welcome.
 
 ## Install
 1. Download `glassstat.exe` from Releases.
