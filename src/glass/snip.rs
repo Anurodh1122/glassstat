@@ -1,5 +1,5 @@
-//! Lets the strip appear in screenshots, after win-glass `snip.rs`, and stops
-//! Windows painting a title bar over it (win-glass `live::no_title_bar`).
+//! Lets the strip appear in screenshots, after the dock app `snip.rs`, and stops
+//! Windows painting a title bar over it (the dock app `live::no_title_bar`).
 //! Live glass is hidden from screen capture (or it would bend its own image),
 //! so it shows itself while a snip is taken; the backdrop holds still meanwhile.
 use std::sync::atomic::{AtomicIsize, Ordering};
@@ -60,7 +60,7 @@ unsafe extern "system" fn on_key(code: i32, wparam: WPARAM, lparam: LPARAM) -> L
     }
     let again = since().is_some_and(|t| t.elapsed() < Duration::from_millis(600));
     show();
-    // another hook (win-glass's dock) may take the key and start the snip
+    // another hook (a dock app) may take the key and start the snip
     let taken = unsafe { CallNextHookEx(None, code, wparam, lparam) };
     if taken.0 != 0 {
         return taken;

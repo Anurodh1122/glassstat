@@ -1,5 +1,5 @@
-//! The win-glass engine on a strip: `glass.wgsl`, `blur.wgsl`, `frost.rs` and
-//! `live.rs` come from win-glass; this file is its `Gpu`, cut down to one pane.
+//! The dock app's engine on a strip: `glass.wgsl`, `blur.wgsl`, `frost.rs` and
+//! `live.rs` come from the dock app; this file is its `Gpu`, cut down to one pane.
 pub mod d3d;
 pub mod frost;
 pub mod hlsl;
@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use winit::window::Window;
 
 /// Screen captured around the window, so the lens has something to pull in.
-/// Must match win-glass `MARGIN` (the shader uses it).
+/// Must match the dock app `MARGIN` (the shader uses it).
 pub const MARGIN: i32 = 100;
 /// Glass inset from the window edge, logical px.
 pub const INSET: f32 = 6.0;
@@ -35,24 +35,24 @@ struct Globals {
     count: f32,
     live: f32,
     scale: f32,
-    apple: f32,
+    preset: f32,
     pad: f32,
     look: [[f32; 4]; 5],
     slabs: [Slab; MAX_SLABS],
 }
 
-/// win-glass `settings::ITEMS` defaults, in the shader's order.
+/// The dock app `settings::ITEMS` defaults, in the shader's order.
 const LOOK: [f32; 20] = [
     1.2, 15.0, 0.1, 0.08, 0.65, 3.0, 0.75, 0.5, 1.15, 0.035, 0.11, 0.86, 0.14, 0.93, 1.0, 0.08,
     0.08, 3.2, 1.0, 0.85,
 ];
 
-/// The shader's 20 values, then the Apple look: 0 off, 1 dock dark, 2 dock light,
+/// The shader's 20 values, then the body preset: 0 off, 1 dock dark, 2 dock light,
 /// 3 clear, 4 regular (see `strip_look`).
 pub type Look = [f32; 21];
 
-/// The dock's look: win-glass's defaults, with the values its settings file
-/// gives the user, read as win-glass `settings.rs` reads them.
+/// The dock's look: the dock app's defaults, with the values its settings file
+/// gives the user, read as the dock app `settings.rs` reads them.
 /// `windows_light`: the taskbar's theme, which `apple = on` follows as the dock does.
 pub fn look(dock_settings: &str, windows_light: bool) -> Look {
     let mut look: Look = [0.0; 21];
@@ -85,11 +85,11 @@ pub fn look(dock_settings: &str, windows_light: bool) -> Look {
     look
 }
 
-/// The look the strip draws: where the dock is dark, the strip has Apple's clear
+/// The look the strip draws: where the dock is dark, the strip has the measured clear
 /// glass, or the regular one (`frosted` in the settings file).
-pub fn strip_look(apple: f32, frosted: bool) -> f32 {
-    match (apple == 1.0, frosted) {
-        (false, _) => apple,
+pub fn strip_look(preset: f32, frosted: bool) -> f32 {
+    match (preset == 1.0, frosted) {
+        (false, _) => preset,
         (true, false) => 3.0,
         (true, true) => 4.0,
     }
@@ -470,7 +470,7 @@ fn uniforms((w, h): (u32, u32), frozen: bool, origin: [f32; 2], screen: [f32; 2]
         // a frozen picture is placed by the window's spot on the screen
         live: if frozen { 0.0 } else { 1.0 },
         scale,
-        apple: look[20],
+        preset: look[20],
         pad: 0.0,
         look: bytemuck::cast::<[f32; 20], _>(std::array::from_fn(|i| look[i])),
         slabs: [Slab::default(); MAX_SLABS],
@@ -570,41 +570,41 @@ mod tests {
 
     #[test]
     fn the_look_is_the_docks_own() {
-        // no file: win-glass's defaults, with nothing added for the strip
+        // no file: the dock app's defaults, with nothing added for the strip
         assert_eq!((&look("", false)[..20], look("", false)[20]), (&LOOK[..], 0.0));
         let l = look("refract = 0.3 # note\nfrost = 0.08\ntint = 9\nradius=abc\nsize = 0.6\n", false);
         assert_eq!((l[0], l[3], l[4], l[12], l[13], l[18]), (0.3, 0.08, 0.65, 0.5, 0.93, 1.0));
     }
 
     #[test]
-    fn the_strip_follows_the_docks_apple_look() {
+    fn the_strip_follows_the_docks_preset() {
         assert_eq!((look("apple = on\n", false)[20], look("apple = on\n", true)[20]), (1.0, 2.0));
         assert_eq!((look("apple = light\n", false)[20], look("apple = dark\n", true)[20]), (2.0, 1.0));
         assert_eq!(look("apple = on # dark\napple = off\n", true)[20], 0.0);
         let shader = include_str!("glass.wgsl");
-        assert!(shader.contains("appleDockLight(p, d.x, d.yz)") && shader.contains("appleDockDark(p, d.x, d.yz)"));
+        assert!(shader.contains("dockLight(p, d.x, d.yz)") && shader.contains("dockDark(p, d.x, d.yz)"));
     }
 
     #[test]
-    fn both_apple_looks_have_the_edge_bleed() {
+    fn both_dock_presets_have_the_edge_bleed() {
         assert_eq!(include_str!("glass.wgsl").matches("far / 9.0 - behind").count(), 2);
     }
 
     #[test]
-    fn the_strip_has_apples_glass_only_where_the_dock_is_dark() {
+    fn the_strip_has_the_measured_glass_only_where_the_dock_is_dark() {
         assert_eq!((strip_look(1.0, false), strip_look(1.0, true)), (3.0, 4.0));
-        for apple in [0.0, 2.0] {
-            assert_eq!((strip_look(apple, true), strip_look(apple, false)), (apple, apple));
+        for preset in [0.0, 2.0] {
+            assert_eq!((strip_look(preset, true), strip_look(preset, false)), (preset, preset));
         }
     }
 
     /// The grey the shader draws in the middle of a `w` x `h` pt shape over flat grey.
-    fn middle_of(apple: f32, shape: (u32, u32), grey: u8) -> u8 {
-        drawn(apple, shape, grey, shape.1 / 2 + 6)
+    fn middle_of(preset: f32, shape: (u32, u32), grey: u8) -> u8 {
+        drawn(preset, shape, grey, shape.1 / 2 + 6)
     }
 
     /// The same down the middle column, at window row `y` (the glass starts at 6).
-    fn drawn(apple: f32, (w, h): (u32, u32), grey: u8, y: u32) -> u8 {
+    fn drawn(preset: f32, (w, h): (u32, u32), grey: u8, y: u32) -> u8 {
         // one at a time: several instances made at once sometimes find no adapter
         static GPU: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _one = GPU.lock().unwrap_or_else(|e| e.into_inner());
@@ -657,7 +657,7 @@ mod tests {
             count: 1.0,
             live: 1.0,
             scale: 1.0,
-            apple,
+            preset,
             pad: 0.0,
             look: bytemuck::cast(LOOK),
             slabs: [Slab::default(); MAX_SLABS],
@@ -714,10 +714,10 @@ mod tests {
         data[(y * row + size.0 / 2 * 4) as usize]
     }
 
-    /// Apple's own greys (`recipe\shapes.json`, `clear-dark-fit.json`). Needs a GPU.
+    /// The reference greys. Needs a GPU.
     #[test]
-    fn apples_glass_gives_apples_greys() {
-        let near = |got: u8, want: u8, what: &str| assert!(got.abs_diff(want) <= 2, "{what}: {got}, Apple {want}");
+    fn the_measured_glass_gives_the_reference_greys() {
+        let near = |got: u8, want: u8, what: &str| assert!(got.abs_diff(want) <= 2, "{what}: {got}, reference {want}");
         near(middle_of(4.0, (200, 170), 255), 146, "regular, large, on white");
         near(middle_of(4.0, (300, 56), 255), 185, "regular, small, on white");
         near(middle_of(4.0, (300, 56), 0), 32, "regular on black");

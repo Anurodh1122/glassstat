@@ -83,7 +83,7 @@ def edges(row):
 def measure(sync, pace):
     ini = os.path.join(DIR, 'lag.ini')
     open(ini, 'w').write(f'x={X}\ny={Y}\nshape=column\nfrosted=false\ngraphics={os.environ.get("LAG_GPU", "auto")}\nrenderer={os.environ.get("LAG_RENDERER", "d3d11")}\ndevices=CPU,RAM,GPU\n')
-    # flat glass with the dock's usual bend: the Apple look bends the row the probe reads
+    # flat glass with the dock's usual bend: the dock preset bends the row the probe reads
     dock = os.path.join(DIR, 'dock.txt')
     open(dock, 'w').write('refract = 0.5\nfrost = 0.02\ntint = 0.04\nradius = 1\napple = off\n')
     env = dict(os.environ, WIN_GLASS_SETTINGS=dock, GLASSSTAT_SETTINGS=ini, GLASSSTAT_DRAG_STEPS='700', GLASSSTAT_DRAG_SEEN='1',

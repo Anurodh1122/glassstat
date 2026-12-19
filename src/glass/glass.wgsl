@@ -1,4 +1,4 @@
-// Liquid glass, a compact port of slab/engine/glass-engine.js
+// Glass, a compact port of web/glass-engine.js
 // (sdCorner, refractOf, the dispersion split and part of colorOps).
 
 // One shape. kind: 0 glass body, 1 glass tile, 2 flat fill, 3 lens (a clear
@@ -18,7 +18,7 @@ struct Globals {
     count: f32,
     live: f32,         // 1 = `wall` is a screen capture centred on the window
     scale: f32,        // physical px per logical px
-    apple: f32,        // Apple look on the body: 0 off, 1 dock dark, 2 dock light, 3 clear, 4 regular
+    preset: f32,        // body preset: 0 off, 1 dock dark, 2 dock light, 3 clear, 4 regular
     look: array<vec4f, 5>, // user settings, in the order of settings.rs
     slabs: array<Slab, 96>,
 }
@@ -72,8 +72,7 @@ fn backdrop(p: vec2f, frostMix: f32) -> vec3f {
     return mix(a, b, frostMix);
 }
 
-// Apple's iPhone glass, dark: regular and clear, from glass-probe `GLASS_RECIPE.md`
-// (2026-12-18; numbers from its `recipe\*.json`). Lengths marked 3 are px at 3x.
+// Phone glass, dark: regular and clear. Lengths marked 3 are px at 3x.
 fn lumaOf(c: vec3f) -> f32 {
     return dot(c, vec3f(0.2126, 0.7152, 0.0722));
 }
@@ -142,8 +141,8 @@ fn edgeLight(d3: f32, n: vec2f, clear: bool) -> f32 {
 }
 
 // `radius` and `squircle`: the outline being drawn, which stays as it is; only
-// the direction of the bend follows Apple's wider circular corner.
-fn appleGlass(p: vec2f, pc: vec2f, half: vec2f, radius: f32, squircle: bool, sd: f32, clear: bool) -> vec3f {
+// the direction of the bend follows a wider circular corner.
+fn measuredGlass(p: vec2f, pc: vec2f, half: vec2f, radius: f32, squircle: bool, sd: f32, clear: bool) -> vec3f {
     let s = max(G.scale, 0.1);
     let u = s / 3.0;                       // window px in one 3x px
     let short = min(half.x, half.y);
@@ -196,12 +195,11 @@ fn appleGlass(p: vec2f, pc: vec2f, half: vec2f, radius: f32, squircle: bool, sd:
     return clamp(c + vec3f(rim / f32(taps)), vec3f(0.0), vec3f(1.0));
 }
 
-// Copied from win-glass `glass.wgsl` (the strip has no tiles),
-// plus the trial's edge bleed (win-glass-trials\law\out\terms-*-knee.json).
-// Apple's iPad dock and icon tiles, dark and light, each fitted to its own screenshot
-// (`apple = on | dark | light`). Fitted at 2 px a point: `two` turns window px into those.
-// Written by win-glass-trials\law\port_app.py; numbers and method in its README.
-fn appleDockDark(p: vec2f, sd: f32, outward: vec2f) -> vec3f {
+// Copied from the dock shader (the strip has no tiles),
+// plus an edge bleed.
+// A tablet dock and icon tiles, dark and light
+// (`preset`). Fitted at 2 px a point: `two` turns window px into those.
+fn dockDark(p: vec2f, sd: f32, outward: vec2f) -> vec3f {
     let two = 2.0 / max(G.scale, 1.0);
     let depth = max(-sd, 0.0) * two;
     let n = normalize(outward + vec2f(1e-6, 0.0));
@@ -239,7 +237,7 @@ fn appleDockDark(p: vec2f, sd: f32, outward: vec2f) -> vec3f {
     return clamp(c, vec3f(0.0), vec3f(1.0));
 }
 
-fn appleDockLight(p: vec2f, sd: f32, outward: vec2f) -> vec3f {
+fn dockLight(p: vec2f, sd: f32, outward: vec2f) -> vec3f {
     let two = 2.0 / max(G.scale, 1.0);
     let depth = max(-sd, 0.0) * two;
     let n = normalize(outward + vec2f(1e-6, 0.0));
@@ -294,13 +292,13 @@ fn glass(p: vec2f, under: vec3f, i: u32) -> vec3f {
     var out = under * (1.0 - G.look[4].x * select(1.0, 0.75, tile) * (1.0 - smoothstep(0.0, short * 0.35, max(d.x, 0.0))));
     let cover = 1.0 - smoothstep(-0.7, 0.7, d.x);
     if (cover <= 0.0) { return out; }
-    if (G.apple > 0.5 && i == 0u && !tile) {
-        if (G.apple > 2.5) { return mix(out, appleGlass(p, pc, half, radius, G.look[4].y > 2.05, d.x, G.apple < 3.5), cover); }
-        if (G.apple > 1.5) { return mix(out, appleDockLight(p, d.x, d.yz), cover); }
-        return mix(out, appleDockDark(p, d.x, d.yz), cover);
+    if (G.preset > 0.5 && i == 0u && !tile) {
+        if (G.preset > 2.5) { return mix(out, measuredGlass(p, pc, half, radius, G.look[4].y > 2.05, d.x, G.preset < 3.5), cover); }
+        if (G.preset > 1.5) { return mix(out, dockLight(p, d.x, d.yz), cover); }
+        return mix(out, dockDark(p, d.x, d.yz), cover);
     }
 
-    // slab's dome refraction (refractOf): sample toward the centre,
+    // dome refraction: sample toward the centre,
     // offset = -n * proximity^curve * refract * short half-edge
     // The bevel is a fixed width at most, so a large pane bends only at its rim
     // and shows what is behind its middle as it is.
@@ -311,7 +309,7 @@ fn glass(p: vec2f, under: vec3f, i: u32) -> vec3f {
         // inside the bevel nothing bends: what is behind, frosted, in one look
         c = backdrop(p, G.look[0].w * select(1.0, G.look[1].w, tile));
     } else {
-    // refraction normal: blend to the stadium normal away from the rim (slab geoOf)
+    // refraction normal: blend to the stadium normal away from the rim
     let n = normalize(mix(d.yz, sdBox(pc, half, short, G.look[4].y).yz, smoothstep(0.0, 0.35 * short, -d.x)) + vec2f(1e-6, 0.0));
     let refr = G.look[0].x * select(1.0, G.look[1].z, tile);
     let off = -n * pow(prox, G.look[0].y) * refr * bevel;
@@ -419,9 +417,9 @@ fn labelled(p: vec2f, c: vec3f) -> vec3f {
     return mix(c, t.rgb, t.a);
 }
 
-// ---- The Portfolio's tab bar (Frame::pill_bar) ----
-// A translation of the slab engine the Portfolio vendors
-// (Portfolio public/vendor/glass/glass-engine.js, WGSL_GLASS) for one bar and
+// ---- The web tab bar (Frame::pill_bar) ----
+// A translation of the web engine
+// (web/glass-engine.js, WGSL_GLASS) for one bar and
 // its pill, with the values the header passes (tune.ts SITE_TUNE_DARK,
 // SITE_BAR_DARK). Engine lengths are CSS px; here 1 CSS px = G.scale px.
 
@@ -429,12 +427,12 @@ const AA_PX: f32 = 1.5; // engine AA_PX: coverage AA half-width, CSS px
 
 // The chosen option's colour: labels are painted at LABEL_DIM (frame.rs) and
 // lit to SELECT_TINT per pixel wherever the pill covers them, so the colour
-// follows the glass as it moves. Apple's tab bar (Glass/bar-pill.mov): blue
+// follows the glass as it moves. The reference tab bar: blue
 // rgb(10,139,250) under the pill, white (248) outside. Change the colour here.
 const SELECT_TINT: vec3f = vec3f(10.0 / 255.0, 139.0 / 255.0, 250.0 / 255.0);
 const LABEL_DIM: f32 = 0.973;
 
-// held, the chosen ink is lighter (the recording: 49,192,253; SELECT_TINT at rest)
+// held, the chosen ink is lighter (49,192,253; SELECT_TINT at rest)
 const HELD_TINT: vec3f = vec3f(49.0 / 255.0, 192.0 / 255.0, 253.0 / 255.0);
 var<private> ink_tint: vec3f = vec3f(10.0 / 255.0, 139.0 / 255.0, 250.0 / 255.0);
 
@@ -503,9 +501,8 @@ fn pillColorOps(cIn: vec3f, sd: f32, n: vec2f, short: f32, sat: f32, lift: f32, 
 // second ring inside the pill's own.
 var<private> through_lens: f32 = 0.0;
 
-// The tab bar's body, from the iOS 26 stills (Glass/calib, third run of the fit,
-// 2026-12-14): what is behind, blurred very little and bent inward by the shift
-// measured on Apple's bar, toned with its face colour values, the colour
+// The tab bar's body (fitted): what is behind, blurred very little and bent inward by the shift
+// measured on the reference bar, toned with its face colour values, the colour
 // directly behind showing toward the rim. Over another shape (a window pane)
 // `under` is kept, which is frosted already, and only toned.
 const BAR_BLUR: f32 = 0.5;      // blur radius, pt (sigma is 0.6 of it)
@@ -519,7 +516,7 @@ const REST_GAIN: f32 = 0.853;
 const REST_LIFT: f32 = -0.0485;
 var<private> blur_radius: f32 = 0.5;
 
-// Apple's bar: depth from the rim -> inward shift, both pt
+// the reference bar: depth from the rim -> inward shift, both pt
 fn bar_bend(depth: f32) -> f32 {
     var d = array<f32, 9>(0.0, 0.333, 1.667, 3.333, 5.333, 7.667, 10.333, 13.667, 15.5);
     var m = array<f32, 9>(5.0, 8.6, 15.93, 13.27, 7.37, 3.17, 1.3, 0.2, 0.0);
@@ -570,7 +567,7 @@ fn blurred(p: vec2f) -> vec3f {
     return c / 256.0;
 }
 
-// Apple's face colour: saturation 1.3, then black .125, middle .525, white .725
+// the reference face colour: saturation 1.3, then black .125, middle .525, white .725
 fn toned(c: vec3f, boost: f32) -> vec3f {
     let y = dot(c, vec3f(0.2126, 0.7152, 0.0722));
     let k = clamp(mix(vec3f(y), c, 1.3), vec3f(0.0), vec3f(1.0));
@@ -637,13 +634,13 @@ struct PillOut {
     cover: f32,
 }
 
-// Held lens, tuned to Apple's controls (Glass/ScreenRecording_12-14-2026
-// 01-29-38_1.mov, fitted in device px at 3x; lengths here in pt = logical px).
-// Same refined Portfolio port as before; these replace or add parameters.
+// Held lens, tuned to the reference controls
+// fitted in device px at 3x; lengths here in pt = logical px).
+// Same refined engine port as before; these replace or add parameters.
 // DIRECTION: at the rim the sample moves INWARD (toward the centre), as the
-// Portfolio's refractOf / lensPoint; the interior is seen slightly shrunk
+// The engine's refractOf / lensPoint; the interior is seen slightly shrunk
 // (barShrink), here by a fixed length per axis instead of 10%.
-const LENS_BAND: f32 = 12.305;   // rim band width, pt (Apple: one size for every knob)
+const LENS_BAND: f32 = 12.305;   // rim band width, pt (reference: one size for every knob)
 const LENS_BEND: f32 = 0.788;   // inward shift at the rim = BEND x BAND (about 9.7 pt)
 const LENS_FALL: f32 = 4.848;    // falloff power over the band (slope > 1 at the rim: a fold, as recorded)
 const LENS_SHR_X: f32 = 5.158;   // interior shrink, pt added to the half width
@@ -658,7 +655,7 @@ const SLIDER_SHR_Y: f32 = 0.0;
 const PILL_SHR_X: f32 = 2.543;   // the pill's own interior shrink, pt (the knobs use LENS_SHR_*)
 const PILL_SHR_Y: f32 = 4.637;
 const PILL_OVAL: f32 = 0.0; // the pill's own normal blend (long shapes hook less)
-const CONTENT_RIM: f32 = 0.0;   // the bar's rim stroke in the lensed ink (the Portfolio's .12)
+const CONTENT_RIM: f32 = 0.0;   // the bar's rim stroke in the lensed ink (the engine's .12)
 const BAR_RIM: f32 = 0.134;       // bar: brightness of its edge ring
 const BAR_SPEC: f32 = 0.141;       // and of its lit edge
 const PILL_BAND: f32 = 6.513;   // the pill's own rim band, bend and falloff (the knobs use LENS_*)
@@ -669,15 +666,15 @@ const PILL_DISP: f32 = 0.0;      // x the port's colour split of the lensed ink
 const PILL_ZOOM_FADE: f32 = 30.0; // the zoom's run-out at the pill's ends, pt
 const PILL_REACH: f32 = 0.0;     // pt further out than barShrink that the ends read the ink
 const PILL_IRIS: f32 = 0.0;      // rainbow just inside the pill's rim, strongest at its corners
-const PILL_ZOOM: f32 = 1.0;     // bar-pill.mov: held label 1.25x, icon 1.23x, with the bar's 1.07x outside
-const PILL_GAIN: f32 = 0.987;     // bar-pill.mov: held lens 50 over the held bar 41
+const PILL_ZOOM: f32 = 1.0;
+const PILL_GAIN: f32 = 0.987;
 const PILL_LIFT: f32 = 0.074;
-const LENS_INNER: f32 = 0.231;   // inner shade toward the rim (the recording's darker rim band)
+const LENS_INNER: f32 = 0.231;
 const LENS_INNER_W: f32 = 9.026; // its width, pt
 const LENS_INNER_DIR: f32 = 0.667; // 0 even all round .. 1 only on the lower left (light from the upper right)
 const KNOB_RIM: f32 = 0.597;     // knob: x the port's border ring brightness
 const KNOB_SPEC: f32 = 0.716;    // knob: x the port's specular
-const PILL_RIM: f32 = 0.570;       // pill: x the port's border ring (bar-pill.mov: a thin rim ~+50 over the inside)
+const PILL_RIM: f32 = 0.570;
 const PILL_SPEC: f32 = 0.259;      // pill: x the port's specular (a faint glow ~+15 under the rim)
 
 // The pill: engine fs_glass + glassColor for the tabs indicator (material
@@ -702,7 +699,7 @@ fn pillLens(p: vec2f, s: Slab, n: u32, cIn: vec3f) -> PillOut {
     let a = clamp(s.style.w, 0.0, 1.0);
     let k = a;                              // contentMix 0 -> 1
     let refract = mix(0.9, 1.4, a);         // LIQUID_REST .9 -> T.refract
-    let disp = mix(0.3, 0.36, a);           // .3 -> T.dispersion (as the source and bar-pill.mov)
+    let disp = mix(0.3, 0.36, a);
     let lift = mix(0.16, select(0.0, -0.089, isPill), a);          // tint .16 -> T.tint
     let sat = mix(1.3, select(1.1, 1.463, isPill), a);           // saturation
     let border = mix(0.45, select(0.6, 0.289, isPill), a);        // border
@@ -727,7 +724,7 @@ fn pillLens(p: vec2f, s: Slab, n: u32, cIn: vec3f) -> PillOut {
 
     // lensPoint / content block (L2 = band .45, bend .305, falloff 4.5, zoom 0;
     // L4 = barShrink .1, counterZoom 0, lensModel 0)
-    // band, bend and falloff fitted to the recording (was .45 x short, .305, 4.5),
+
     // barShrink a fixed length per axis (was 1 + .1 k)
     let bw = max(min(select(LENS_BAND, PILL_BAND, isPill), short), 1.0);
     let tr = 1.0 - clamp(-sd / bw, 0.0, 1.0);
@@ -746,11 +743,11 @@ fn pillLens(p: vec2f, s: Slab, n: u32, cIn: vec3f) -> PillOut {
     // its body, bent exactly like its painted content. INWARD at the rim.
     let lp = base - nr * A * bw * trn;
     let q = ctr + mix(pc + off, lp, kA) * sc;
-    // the tab bar's ink at rest is the recording's (23,156,252)
+
     ink_tint = mix(select(SELECT_TINT, vec3f(23.0, 156.0, 252.0) / 255.0, s.style.y > 1.5), HELD_TINT, a);
     through_lens = select(0.0, k, isPill);
     var c = scene(q, n);
-    // the bar's bent edge is soft in the recording: four taps across it
+
     let soft = nr * PILL_SOFT * k * sc;
     let soften = isPill && PILL_SOFT * k * tr > 0.01;
     if (soften) {
@@ -769,12 +766,12 @@ fn pillLens(p: vec2f, s: Slab, n: u32, cIn: vec3f) -> PillOut {
             }
             // green a little too, so the steps read as a ramp, not three blocks
             let mid = 0.5 * (scene(q - 0.3 * tw, n).g + scene(q + 0.3 * tw, n).g);
-            // the recording's ramps are paler than a bare split
+
             c = mix(c, vec3f(split.x, mid, split.y), 0.482);
         }
     }
     through_lens = 0.0;
-    // the recording's interior: a little darker, a little lifted (labels are not)
+
     c = c * mix(1.0, select(KNOB_GAIN, PILL_GAIN, isPill), a) + vec3f(select(KNOB_LIFT, PILL_LIFT, isPill) * a);
 
     // content: fringeSoft .6 spreads, widens and softens the split
@@ -847,9 +844,9 @@ fn pillLens(p: vec2f, s: Slab, n: u32, cIn: vec3f) -> PillOut {
     let d3 = (vec3f(-sd) - vec3f(1.3, 2.4, 3.6)) / 1.3;
     let corner = 0.03 + 0.97 * clamp(2.2 * abs(nr.x * nr.y), 0.0, 1.0);
     res += exp(-d3 * d3) * vec3f(0.45, 0.9, 1.0) * PILL_IRIS * corner * a;
-    // restDim .78 (the port's .88 left the resting pill blacker than the recording's): darker body at rest, fading out with the lens
+
     if (s.style.y > 1.5) {
-        // Apple's resting pill: the bar beneath frosted, its colours kept
+        // the reference resting pill: the bar beneath frosted, its colours kept
         if (kA < 1.0) {
             blur_radius = REST_BLUR;
             let f = scene(p, n);

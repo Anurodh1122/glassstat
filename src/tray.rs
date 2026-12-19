@@ -216,8 +216,8 @@ mod tests {
         let p = pixels(SIDE);
         let at = |x: usize, y: usize| &p[(y * SIDE + x) * 4..][..4];
         assert_eq!(at(0, 0)[3], 0);
-        assert_eq!(at(15, 10), [255, 255, 255, 255]);
-        assert_eq!(at(2, 16), [34, 28, 26, 255]);
+        assert_eq!([at(7, 20), at(15, 10), at(23, 20)], [[14, 65, 183, 255], [70, 140, 247, 255], [40, 100, 222, 255]]); // rust bars
+        assert_eq!(at(2, 16), [26, 28, 34, 255]);
         assert!(!icon(true).is_invalid() && !icon(false).is_invalid());
     }
 

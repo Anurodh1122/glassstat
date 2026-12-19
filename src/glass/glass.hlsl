@@ -12,7 +12,7 @@ struct Globals {
     float count;
     float live;
     float scale;
-    float apple;
+    float preset;
     int _pad8_0;
     float4 look[5];
     Slab slabs[96];
@@ -381,7 +381,7 @@ float edgeLight(float d3_, float2 n, bool clear)
     return _e206;
 }
 
-float3 appleGlass(float2 p_5, float2 pc, float2 half_1, float radius, bool squircle, float sd_1, bool clear_1)
+float3 measuredGlass(float2 p_5, float2 pc, float2 half_1, float radius, bool squircle, float sd_1, bool clear_1)
 {
     float amount = (float)0;
     float height = (float)0;
@@ -469,7 +469,7 @@ float3 appleGlass(float2 p_5, float2 pc, float2 half_1, float radius, bool squir
     return clamp((_e225 + ((_e226 / float(taps))).xxx), (0.0).xxx, (1.0).xxx);
 }
 
-float3 appleDockDark(float2 p_6, float sd_2, float2 outward)
+float3 dockDark(float2 p_6, float sd_2, float2 outward)
 {
     float3 c_4 = (float3)0;
     float light[20] = Constructarray20_float_(-0.02285, 0.00452, 0.01396, -0.03821, -0.01243, 0.02689, 0.00257, 0.03553, -0.0233, -0.01851, 0.02758, 0.00402, -0.01219, -0.01644, -0.00777, 0.03613, -0.00201, -0.0398, -0.05041, 0.0008);
@@ -572,7 +572,7 @@ float3 appleDockDark(float2 p_6, float sd_2, float2 outward)
     return clamp(_e325, (0.0).xxx, (1.0).xxx);
 }
 
-float3 appleDockLight(float2 p_7, float sd_3, float2 outward_1)
+float3 dockLight(float2 p_7, float sd_3, float2 outward_1)
 {
     float3 c_5 = (float3)0;
     float light_1[20] = Constructarray20_float_(0.02798, 0.00159, 0.03595, -0.03747, -0.00175, 0.05916, -0.0005, 0.04375, -0.04804, -0.01144, 0.02469, 0.00257, -0.0025, -0.03542, -0.01087, 0.00981, -0.00136, -0.0148, -0.00864, 0.00851);
@@ -719,7 +719,7 @@ float3 glass(float2 p_8, float3 under, uint i_3)
         float3 _e104 = out_;
         return _e104;
     }
-    float _e107 = G.apple;
+    float _e107 = G.preset;
     if ((_e107 > 0.5)) {
         local_4 = (i_3 == 0u);
     } else {
@@ -733,23 +733,23 @@ float3 glass(float2 p_8, float3 under, uint i_3)
     }
     bool _e120 = local_5;
     if (_e120) {
-        float _e123 = G.apple;
+        float _e123 = G.preset;
         if ((_e123 > 2.5)) {
             float3 _e126 = out_;
             float _e127 = radius_1;
             float _e132 = G.look[4].y;
-            float _e138 = G.apple;
-            const float3 _e141 = appleGlass(p_8, pc_2, half_4, _e127, (_e132 > 2.05), _e72.x, (_e138 < 3.5));
+            float _e138 = G.preset;
+            const float3 _e141 = measuredGlass(p_8, pc_2, half_4, _e127, (_e132 > 2.05), _e72.x, (_e138 < 3.5));
             return lerp(_e126, _e141, cover);
         }
-        float _e145 = G.apple;
+        float _e145 = G.preset;
         if ((_e145 > 1.5)) {
             float3 _e148 = out_;
-            const float3 _e151 = appleDockLight(p_8, _e72.x, _e72.yz);
+            const float3 _e151 = dockLight(p_8, _e72.x, _e72.yz);
             return lerp(_e148, _e151, cover);
         }
         float3 _e153 = out_;
-        const float3 _e156 = appleDockDark(p_8, _e72.x, _e72.yz);
+        const float3 _e156 = dockDark(p_8, _e72.x, _e72.yz);
         return lerp(_e153, _e156, cover);
     }
     float _e160 = G.scale;

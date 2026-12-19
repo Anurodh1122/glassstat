@@ -1,6 +1,8 @@
 # Changelog
 
 ## 0.6.0 (2026-12-18)
+- The glass is the Glasswright engine's shaders.
+- The icon is rust-coloured, and the README shows it.
 - The exe no longer needs the Visual C++ runtime, so it starts on a fresh Windows.
 - Renamed from win-stats to GlassStat (`glassstat.exe`). `--install` carries over the settings of a win-stats
   install and removes it. Test variables are now `GLASSSTAT_*`.
@@ -41,7 +43,7 @@
   to wgpu; a timed-out GPU wait no longer cuts the next one short.
 - Light look: white text with a soft dark rim, so it reads over bright and dark windows.
 - "Always on top" now holds (the strip raises itself again each reading), and the dock's edge bleed.
-- Includes 0.3.6 (the dock's Apple look).
+- Includes 0.3.6 (the dock's preset).
 - Direct3D 11 renderer (`renderer=d3d11`, default; `renderer=wgpu` keeps the old one): the screen behind
   the strip stays on the GPU when the strip's screen is driven by the drawing GPU. Same shaders (translated
   by naga), pixel-identical frames. Falls back to wgpu if Direct3D 11 cannot start.
@@ -54,7 +56,7 @@
 - The rim light no longer steps along the corners: it is averaged over each pixel (same as before at 3x).
 
 ## 0.3.8 (2026-12-18)
-- Where the dock is dark, the strip has Apple's iPhone glass from glass-probe's recipe: clear, or the
+- Where the dock is dark, the strip has a measured glass: clear, or the
   regular one with Style > Frosted. Style > "Dark: keep the dock's look" (`dock_look`) brings the old
   look back. The light look and `apple = off` are as before. Corner outline unchanged.
 - The Direct3D copy (`wip\d3d11`, 0.3.7) does not have this yet.
@@ -63,11 +65,11 @@
 - Light look: white text with a soft dark rim, so it reads over bright and dark windows.
 - "Always on top" now holds: the glass strip raises itself again each reading, so windows that were put
   on top later no longer stay above it.
-- The Apple look has the trial's edge bleed, which the dock itself does not use. Corners stay as before.
+- The dock preset has an edge bleed, which the dock itself does not use. Corners stay as before.
 - The tray icon is the strip's own (three level bars) instead of the generic Windows one.
 - `apple = on` follows the Windows taskbar theme as the dock does; `dark` and `light` also work. The
   light look keeps white text.
-- `apple = on` in the dock's settings now gives the strip the dock's fitted Apple look (dark), as the
+- `apple = on` in the dock's settings now gives the strip the dock's fitted preset (dark), as the
   dock has it. The bend and tint sliders do not apply to it, as in the dock.
 
 ## 0.3.5 (2026-12-16)
@@ -94,7 +96,7 @@
 - The screens are read once per move, not at every step of a keyboard/Windows move.
 
 ## 0.3.1 (2026-12-16)
-- Capture as the win-glass dock does: only the area behind the strip, one screen snapshot while dragged.
+- Capture as the dock app does: only the area behind the strip, one screen snapshot while dragged.
 
 ## 0.3.0 (2026-12-16)
 - Performance menu: Auto (the GPU that drives the screen; stops copying the screen behind
@@ -128,6 +130,6 @@
 
 ## 0.1.0 (2026-12-15)
 - Stat strip: CPU, RAM, GPU, both fans, disk, network, battery, uptime.
-- Liquid-glass pane (win-glass engine) or light GDI strip.
+- Liquid-glass pane (the dock app's engine) or light GDI strip.
 - Right-click menu: readings, always on top, lock, click-through, opacity (light strip).
-- Glass look is the win-glass dock's own, followed live.
+- Glass look is the dock app's own, followed live.

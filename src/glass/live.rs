@@ -1,4 +1,4 @@
-//! Live backdrop: the capture part of win-glass `live.rs`, unchanged.
+//! Live backdrop: the capture part of the dock app `live.rs`, unchanged.
 #![allow(dead_code)]
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};

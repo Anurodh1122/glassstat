@@ -113,7 +113,7 @@ struct App {
     settings: Settings,
     path: PathBuf,
     look: glass::Look,
-    /// When win-glass's settings file was last written.
+    /// When the dock app's settings file was last written.
     dock: Option<SystemTime>,
     /// The taskbar's theme when the dock's settings were last taken up.
     light: bool,
@@ -1019,7 +1019,7 @@ fn window_rect(window: &Window) -> [i32; 4] {
     [at.x, at.y, at.x + size.width as i32, at.y + size.height as i32]
 }
 
-/// Whether the taskbar's theme is light, read as win-glass reads it.
+/// Whether the taskbar's theme is light, read as the dock app reads it.
 fn windows_is_light() -> bool {
     let (mut value, mut size) = (0u32, 4u32);
     let read = unsafe {
@@ -1036,7 +1036,7 @@ fn windows_is_light() -> bool {
     read.is_ok() && value != 0
 }
 
-/// win-glass's settings file, found as win-glass finds it.
+/// the dock app's settings file, found as the dock app finds it.
 fn dock_settings() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("WIN_GLASS_SETTINGS") {
         return Some(p.into());

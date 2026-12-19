@@ -1,4 +1,4 @@
-# GlassStat
+# <img src="docs/icon.png" width="40" alt=""> GlassStat
 
 A small always-on-top strip of system readings for Windows, drawn as live glass over whatever is behind it.
 Native Rust, Direct3D 11 (Vulkan optional).
@@ -18,6 +18,9 @@ Works on Windows 11. Some readings depend on your hardware:
 | CPU power | tested on AMD only |
 
 Tested on one ASUS laptop with an AMD processor and NVIDIA graphics. Reports from other PCs are welcome.
+
+## Glass engine
+The glass is drawn by the shaders of [Glasswright](https://github.com/Anurodh1122/glasswright).
 
 ## Install
 1. Download `glassstat.exe` from Releases.
