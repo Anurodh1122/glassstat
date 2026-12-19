@@ -257,6 +257,11 @@ mod tests {
     }
 
     #[test]
+    fn the_exe_needs_no_visual_c_runtime() {
+        assert!(cfg!(target_feature = "crt-static"), "see .cargo/config.toml");
+    }
+
+    #[test]
     fn settings_of_the_old_name_are_carried_over_first() {
         let (from, data) = (Path::new(r"E:\x\glassstat.exe"), Path::new(r"C:\d"));
         let old = Path::new(r"C:\d\win-stats\win-stats.ini");

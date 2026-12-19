@@ -1,6 +1,7 @@
 # Changelog
 
 ## 0.6.0 (2026-12-18)
+- The exe no longer needs the Visual C++ runtime, so it starts on a fresh Windows.
 - Renamed from win-stats to GlassStat (`glassstat.exe`). `--install` carries over the settings of a win-stats
   install and removes it. Test variables are now `GLASSSTAT_*`.
 - The glass could still keep an old picture with nothing logged. The screen copy is now started afresh every

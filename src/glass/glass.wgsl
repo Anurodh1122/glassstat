@@ -78,16 +78,21 @@ fn lumaOf(c: vec3f) -> f32 {
     return dot(c, vec3f(0.2126, 0.7152, 0.0722));
 }
 
+// The sharp picture alone: backdrop() would read the frosted one too.
+fn sharp(p: vec2f) -> vec3f {
+    return textureSampleLevel(wall, samp, wallUV(p), 0.0).rgb;
+}
+
 // The sharp picture under a gaussian of `sigma` window px.
 fn soft(p: vec2f, sigma: f32) -> vec3f {
-    if (sigma < 0.35) { return backdrop(p, 0.0); }
+    if (sigma < 0.35) { return sharp(p); }
     var sum = vec3f(0.0);
     var all = 0.0;
     for (var y = -4; y <= 4; y++) {
         for (var x = -4; x <= 4; x++) {
             let o = vec2f(f32(x), f32(y)) * 0.55;  // close enough not to ghost
             let w = exp(-0.5 * dot(o, o));
-            sum += w * backdrop(p + o * sigma, 0.0);
+            sum += w * sharp(p + o * sigma);
             all += w;
         }
     }

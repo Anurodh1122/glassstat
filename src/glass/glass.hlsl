@@ -157,7 +157,14 @@ float lumaOf(float3 c_1)
     return dot(c_1, float3(0.2126, 0.7152, 0.0722));
 }
 
-float3 soft(float2 p_3, float sigma)
+float3 sharp(float2 p_3)
+{
+    const float2 _e3 = wallUV(p_3);
+    float4 _e5 = wall.SampleLevel(samp, _e3, 0.0);
+    return _e5.xyz;
+}
+
+float3 soft(float2 p_4, float sigma)
 {
     float3 sum = (0.0).xxx;
     float all_ = 0.0;
@@ -165,18 +172,18 @@ float3 soft(float2 p_3, float sigma)
     int x = (int)0;
 
     if ((sigma < 0.35)) {
-        const float3 _e5 = backdrop(p_3, 0.0);
-        return _e5;
+        const float3 _e4 = sharp(p_4);
+        return _e4;
     }
     bool loop_init = true;
     [loop] while(true) {
         if (!loop_init) {
-            int _e45 = y;
-            y = asint(asuint(_e45) + asuint(int(1)));
+            int _e43 = y;
+            y = asint(asuint(_e43) + asuint(int(1)));
         }
         loop_init = false;
-        int _e13 = y;
-        if ((_e13 <= int(4))) {
+        int _e12 = y;
+        if ((_e12 <= int(4))) {
         } else {
             break;
         }
@@ -185,32 +192,32 @@ float3 soft(float2 p_3, float sigma)
             bool loop_init_1 = true;
             [loop] while(true) {
                 if (!loop_init_1) {
-                    int _e42 = x;
-                    x = asint(asuint(_e42) + asuint(int(1)));
+                    int _e40 = x;
+                    x = asint(asuint(_e40) + asuint(int(1)));
                 }
                 loop_init_1 = false;
-                int _e18 = x;
-                if ((_e18 <= int(4))) {
+                int _e17 = x;
+                if ((_e17 <= int(4))) {
                 } else {
                     break;
                 }
                 {
-                    int _e21 = x;
-                    int _e23 = y;
-                    float2 o = (float2(float(_e21), float(_e23)) * 0.55);
+                    int _e20 = x;
+                    int _e22 = y;
+                    float2 o = (float2(float(_e20), float(_e22)) * 0.55);
                     float w_1 = exp((-0.5 * dot(o, o)));
-                    float3 _e32 = sum;
-                    const float3 _e36 = backdrop((p_3 + (o * sigma)), 0.0);
-                    sum = (_e32 + (w_1 * _e36));
-                    float _e39 = all_;
-                    all_ = (_e39 + w_1);
+                    float3 _e31 = sum;
+                    const float3 _e34 = sharp((p_4 + (o * sigma)));
+                    sum = (_e31 + (w_1 * _e34));
+                    float _e37 = all_;
+                    all_ = (_e37 + w_1);
                 }
             }
         }
     }
-    float3 _e47 = sum;
-    float _e48 = all_;
-    return (_e47 / (_e48).xxx);
+    float3 _e45 = sum;
+    float _e46 = all_;
+    return (_e45 / (_e46).xxx);
 }
 
 typedef float ret_Constructarray16_float_[16];
@@ -374,7 +381,7 @@ float edgeLight(float d3_, float2 n, bool clear)
     return _e206;
 }
 
-float3 appleGlass(float2 p_4, float2 pc, float2 half_1, float radius, bool squircle, float sd_1, bool clear_1)
+float3 appleGlass(float2 p_5, float2 pc, float2 half_1, float radius, bool squircle, float sd_1, bool clear_1)
 {
     float amount = (float)0;
     float height = (float)0;
@@ -402,7 +409,7 @@ float3 appleGlass(float2 p_4, float2 pc, float2 half_1, float radius, bool squir
     float _e51 = height;
     float t_3 = clamp((d_3 / (_e51 * s_3)), 0.0, 1.0);
     float _e57 = amount;
-    float2 q_5 = (p_4 - (((n_5 * _e57) * s_3) * (1.0 - sqrt(max((1.0 - ((1.0 - t_3) * (1.0 - t_3))), 0.0)))));
+    float2 q_5 = (p_5 - (((n_5 * _e57) * s_3) * (1.0 - sqrt(max((1.0 - ((1.0 - t_3) * (1.0 - t_3))), 0.0)))));
     if (clear_1) {
         const float3 _e77 = soft(q_5, (1.0 * u));
         const float _e78 = lumaOf(_e77);
@@ -412,14 +419,14 @@ float3 appleGlass(float2 p_4, float2 pc, float2 half_1, float radius, bool squir
         float sigma_1 = min(((0.728 + (6.043 * big)) + (0.208 * exp(((-(d_3) / u) / 63.119)))), 18.0);
         const float3 _e117 = soft(q_5, (sigma_1 * u));
         float spread = (6.576 * u);
-        const float3 _e120 = soft(p_4, spread);
+        const float3 _e120 = soft(p_5, spread);
         other = _e120;
         float opacity = clamp(((side_1 - 64.0) / 120.0), 0.0, 0.8);
         if ((opacity > 0.0)) {
             float reachOut = ((0.35 * side_1) * s_3);
             float k_6 = clamp((1.0 - (d_3 / reachOut)), 0.0, 1.0);
             float3 _e140 = other;
-            const float3 _e152 = soft((p_4 + ((n_5 * reachOut) * (1.0 - sqrt(max((1.0 - (k_6 * k_6)), 0.0))))), spread);
+            const float3 _e152 = soft((p_5 + ((n_5 * reachOut) * (1.0 - sqrt(max((1.0 - (k_6 * k_6)), 0.0))))), spread);
             other = max(_e140, _e152);
         }
         const float _e154 = lumaOf(_e117);
@@ -462,7 +469,7 @@ float3 appleGlass(float2 p_4, float2 pc, float2 half_1, float radius, bool squir
     return clamp((_e225 + ((_e226 / float(taps))).xxx), (0.0).xxx, (1.0).xxx);
 }
 
-float3 appleDockDark(float2 p_5, float sd_2, float2 outward)
+float3 appleDockDark(float2 p_6, float sd_2, float2 outward)
 {
     float3 c_4 = (float3)0;
     float light[20] = Constructarray20_float_(-0.02285, 0.00452, 0.01396, -0.03821, -0.01243, 0.02689, 0.00257, 0.03553, -0.0233, -0.01851, 0.02758, 0.00402, -0.01219, -0.01644, -0.00777, 0.03613, -0.00201, -0.0398, -0.05041, 0.0008);
@@ -479,7 +486,7 @@ float3 appleDockDark(float2 p_5, float sd_2, float2 outward)
     float edge = clamp((1.0 - (depth_1 / 27.07)), 0.0, 1.0);
     float f_2 = (1.0 - sqrt(max((1.0 - (edge * edge)), 0.0)));
     float _e43 = G.look[0].w;
-    const float3 _e44 = backdrop((p_5 - (n_6 * ((58.537 * f_2) / two))), _e43);
+    const float3 _e44 = backdrop((p_6 - (n_6 * ((58.537 * f_2) / two))), _e43);
     float luma = dot(_e44, float3(0.2126, 0.7152, 0.0722));
     c_4 = ((((0.72335 * luma) + 0.06952)).xxx + (1.08503 * (_e44 - (luma).xxx)));
     bool loop_init_5 = true;
@@ -538,7 +545,7 @@ float3 appleDockDark(float2 p_5, float sd_2, float2 outward)
                     float3 _e160 = far;
                     int _e161 = x_1;
                     int _e163 = y_2;
-                    const float3 _e171 = backdrop((p_5 + (float2(float(_e161), float(_e163)) * (26.0 / two))), 1.0);
+                    const float3 _e171 = backdrop((p_6 + (float2(float(_e161), float(_e163)) * (26.0 / two))), 1.0);
                     far = (_e160 + _e171);
                 }
             }
@@ -565,7 +572,7 @@ float3 appleDockDark(float2 p_5, float sd_2, float2 outward)
     return clamp(_e325, (0.0).xxx, (1.0).xxx);
 }
 
-float3 appleDockLight(float2 p_6, float sd_3, float2 outward_1)
+float3 appleDockLight(float2 p_7, float sd_3, float2 outward_1)
 {
     float3 c_5 = (float3)0;
     float light_1[20] = Constructarray20_float_(0.02798, 0.00159, 0.03595, -0.03747, -0.00175, 0.05916, -0.0005, 0.04375, -0.04804, -0.01144, 0.02469, 0.00257, -0.0025, -0.03542, -0.01087, 0.00981, -0.00136, -0.0148, -0.00864, 0.00851);
@@ -582,7 +589,7 @@ float3 appleDockLight(float2 p_6, float sd_3, float2 outward_1)
     float edge_1 = clamp((1.0 - (depth_2 / 26.802)), 0.0, 1.0);
     float f_3 = (1.0 - sqrt(max((1.0 - (edge_1 * edge_1)), 0.0)));
     float _e43 = G.look[0].w;
-    const float3 _e44 = backdrop((p_6 - (n_7 * ((58.377 * f_3) / two_1))), _e43);
+    const float3 _e44 = backdrop((p_7 - (n_7 * ((58.377 * f_3) / two_1))), _e43);
     float luma_1 = dot(_e44, float3(0.2126, 0.7152, 0.0722));
     c_5 = ((((0.74747 * luma_1) + 0.14912)).xxx + (1.242 * (_e44 - (luma_1).xxx)));
     bool loop_init_8 = true;
@@ -641,7 +648,7 @@ float3 appleDockLight(float2 p_6, float sd_3, float2 outward_1)
                     float3 _e160 = far_1;
                     int _e161 = x_2;
                     int _e163 = y_3;
-                    const float3 _e171 = backdrop((p_6 + (float2(float(_e161), float(_e163)) * (26.0 / two_1))), 1.0);
+                    const float3 _e171 = backdrop((p_7 + (float2(float(_e161), float(_e163)) * (26.0 / two_1))), 1.0);
                     far_1 = (_e160 + _e171);
                 }
             }
@@ -668,7 +675,7 @@ float3 appleDockLight(float2 p_6, float sd_3, float2 outward_1)
     return clamp(_e325, (0.0).xxx, (1.0).xxx);
 }
 
-float3 glass(float2 p_7, float3 under, uint i_3)
+float3 glass(float2 p_8, float3 under, uint i_3)
 {
     float radius_1 = (float)0;
     bool local_3 = (bool)0;
@@ -681,7 +688,7 @@ float3 glass(float2 p_7, float3 under, uint i_3)
     bool tile = (_e8 == 1.0);
     float4 s_4 = G.slabs[i_3].rect;
     float2 half_4 = (s_4.zw * 0.5);
-    float2 pc_2 = (p_7 - (s_4.xy + half_4));
+    float2 pc_2 = (p_8 - (s_4.xy + half_4));
     float short_2 = min(half_4.x, half_4.y);
     float2 apart = (abs(pc_2) - half_4);
     if ((max(apart.x, apart.y) > (short_2 * 0.35))) {
@@ -732,17 +739,17 @@ float3 glass(float2 p_7, float3 under, uint i_3)
             float _e127 = radius_1;
             float _e132 = G.look[4].y;
             float _e138 = G.apple;
-            const float3 _e141 = appleGlass(p_7, pc_2, half_4, _e127, (_e132 > 2.05), _e72.x, (_e138 < 3.5));
+            const float3 _e141 = appleGlass(p_8, pc_2, half_4, _e127, (_e132 > 2.05), _e72.x, (_e138 < 3.5));
             return lerp(_e126, _e141, cover);
         }
         float _e145 = G.apple;
         if ((_e145 > 1.5)) {
             float3 _e148 = out_;
-            const float3 _e151 = appleDockLight(p_7, _e72.x, _e72.yz);
+            const float3 _e151 = appleDockLight(p_8, _e72.x, _e72.yz);
             return lerp(_e148, _e151, cover);
         }
         float3 _e153 = out_;
-        const float3 _e156 = appleDockDark(p_7, _e72.x, _e72.yz);
+        const float3 _e156 = appleDockDark(p_8, _e72.x, _e72.yz);
         return lerp(_e153, _e156, cover);
     }
     float _e160 = G.scale;
@@ -751,7 +758,7 @@ float3 glass(float2 p_7, float3 under, uint i_3)
     if ((prox <= 0.0)) {
         float _e181 = G.look[0].w;
         float _e186 = G.look[1].w;
-        const float3 _e190 = backdrop(p_7, (_e181 * (tile ? _e186 : 1.0)));
+        const float3 _e190 = backdrop(p_8, (_e181 * (tile ? _e186 : 1.0)));
         c_6 = _e190;
     } else {
         float _e196 = G.look[4].y;
@@ -769,9 +776,9 @@ float3 glass(float2 p_7, float3 under, uint i_3)
         float _e261 = G.look[1].x;
         float _e266 = G.look[1].y;
         float frostMix_1 = lerp((_e248 * (tile ? _e253 : 1.0)), _e261, pow(prox, _e266));
-        const float3 _e273 = backdrop((p_7 + (off * (1.0 + disp))), frostMix_1);
-        const float3 _e276 = backdrop((p_7 + off), frostMix_1);
-        const float3 _e282 = backdrop((p_7 + (off * (1.0 - disp))), frostMix_1);
+        const float3 _e273 = backdrop((p_8 + (off * (1.0 + disp))), frostMix_1);
+        const float3 _e276 = backdrop((p_8 + off), frostMix_1);
+        const float3 _e282 = backdrop((p_8 + (off * (1.0 - disp))), frostMix_1);
         c_6 = float3(_e273.x, _e276.y, _e282.z);
     }
     if ((i_3 == 0u)) {
@@ -809,10 +816,10 @@ float3 glass(float2 p_7, float3 under, uint i_3)
     return lerp(_e411, _e412, cover);
 }
 
-float3 pill(float2 p_8, float4 rect)
+float3 pill(float2 p_9, float4 rect)
 {
     float2 half_5 = (rect.zw * 0.5);
-    const float3 _e12 = sdBox((p_8 - (rect.xy + half_5)), half_5, min(half_5.x, half_5.y), 2.0);
+    const float3 _e12 = sdBox((p_9 - (rect.xy + half_5)), half_5, min(half_5.x, half_5.y), 2.0);
     return _e12;
 }
 
@@ -848,7 +855,7 @@ float3 sdStadium(float2 pw, float2 half_2)
     return float3(sd_6, (_e41 * ((pw >= (0.0).xx) ? (1.0).xx : (-1.0).xx)));
 }
 
-bool covered_by_shape(float2 p_9, uint i_4)
+bool covered_by_shape(float2 p_10, uint i_4)
 {
     uint j = 0u;
     bool local_7 = (bool)0;
@@ -877,13 +884,13 @@ bool covered_by_shape(float2 p_9, uint i_4)
             }
             bool _e23 = local_7;
             if (_e23) {
-                local_8 = all((p_9 >= t_4.rect.xy));
+                local_8 = all((p_10 >= t_4.rect.xy));
             } else {
                 local_8 = false;
             }
             bool _e31 = local_8;
             if (_e31) {
-                local_9 = all((p_9 <= (t_4.rect.xy + t_4.rect.zw)));
+                local_9 = all((p_10 <= (t_4.rect.xy + t_4.rect.zw)));
             } else {
                 local_9 = false;
             }
@@ -902,7 +909,7 @@ ret_Constructarray5_float_ Constructarray5_float_(float arg0, float arg1, float 
     return ret;
 }
 
-float3 blurred(float2 p_10)
+float3 blurred(float2 p_11)
 {
     float3 sum_1 = (0.0).xxx;
     float total = 0.0;
@@ -951,7 +958,7 @@ float3 blurred(float2 p_10)
                         float2 o_1 = (float2(float(_e30), float(_e32)) * 0.6);
                         float w_2 = exp((-0.5 * dot(o_1, o_1)));
                         float3 _e41 = sum_1;
-                        const float2 _e46 = wallUV((p_10 + (o_1 * sigma_2)));
+                        const float2 _e46 = wallUV((p_11 + (o_1 * sigma_2)));
                         float4 _e48 = wall.SampleLevel(samp, _e46, 0.0);
                         sum_1 = (_e41 + (w_2 * _e48.xyz));
                         float _e52 = total;
@@ -993,7 +1000,7 @@ float3 blurred(float2 p_10)
                 {
                     int _e84 = x_4;
                     int _e88 = y_5;
-                    float2 at_2 = (p_10 + ((float2(float(asint(asuint(_e84) - asuint(int(2)))), float(asint(asuint(_e88) - asuint(int(2))))) * 0.6) * r_2));
+                    float2 at_2 = (p_11 + ((float2(float(asint(asuint(_e84) - asuint(int(2)))), float(asint(asuint(_e88) - asuint(int(2))))) * 0.6) * r_2));
                     float3 _e97 = c_7;
                     int _e98 = x_4;
                     float _e100 = k_5[min(uint(_e98), 4u)];
@@ -1065,7 +1072,7 @@ float3 toned(float3 c_8, float boost)
     return (((k_7 < (0.5).xxx) ? low : high) + (boost).xxx);
 }
 
-float3 barFrost(float2 p_11, float3 under_1, Slab s, uint i_6, float sd_4, float2 n_1)
+float3 barFrost(float2 p_12, float3 under_1, Slab s, uint i_6, float sd_4, float2 n_1)
 {
     float3 behind = (float3)0;
     float3 near = (float3)0;
@@ -1074,12 +1081,12 @@ float3 barFrost(float2 p_11, float3 under_1, Slab s, uint i_6, float sd_4, float
     float sc = max(_e8, 1.0);
     behind = under_1;
     near = under_1;
-    const bool _e13 = covered_by_shape(p_11, i_6);
+    const bool _e13 = covered_by_shape(p_12, i_6);
     if (!(_e13)) {
         const float _e16 = bar_bend(-(sd_4));
-        const float3 _e20 = blurred((p_11 - ((n_1 * _e16) * sc)));
+        const float3 _e20 = blurred((p_12 - ((n_1 * _e16) * sc)));
         behind = _e20;
-        const float3 _e21 = blurred(p_11);
+        const float3 _e21 = blurred(p_12);
         near = _e21;
     }
     float3 _e22 = behind;
@@ -1110,14 +1117,14 @@ float3 pillColorOps(float3 cIn, float sd_5, float2 n_2, float short_, float sat,
     return _e82;
 }
 
-float3 barBody(float2 p_12, float3 under_2, Slab s_1, uint i_7)
+float3 barBody(float2 p_13, float3 under_2, Slab s_1, uint i_7)
 {
     float3 body = (float3)0;
 
     float _e6 = G.scale;
     float sc_1 = max(_e6, 1.0);
     float2 half_6 = ((s_1.rect.zw * 0.5) / (sc_1).xx);
-    const float3 _e21 = sdStadium((((p_12 - s_1.rect.xy) / (sc_1).xx) - half_6), half_6);
+    const float3 _e21 = sdStadium((((p_13 - s_1.rect.xy) / (sc_1).xx) - half_6), half_6);
     float cover_1 = (1.0 - smoothstep(-0.7, 0.7, (_e21.x * sc_1)));
     if ((cover_1 <= 0.0)) {
         return under_2;
@@ -1125,7 +1132,7 @@ float3 barBody(float2 p_12, float3 under_2, Slab s_1, uint i_7)
     float short_3 = min(half_6.x, half_6.y);
     body = s_1.color.xyz;
     if ((s_1.style.y > 0.5)) {
-        const float3 _e44 = barFrost(p_12, under_2, s_1, i_7, _e21.x, _e21.yz);
+        const float3 _e44 = barFrost(p_13, under_2, s_1, i_7, _e21.x, _e21.yz);
         body = _e44;
     }
     float3 _e45 = body;
@@ -1135,13 +1142,13 @@ float3 barBody(float2 p_12, float3 under_2, Slab s_1, uint i_7)
     return lerp(under_2, _e63, (cover_1 * s_1.color.w));
 }
 
-float3 scene(float2 p_13, uint n_3)
+float3 scene(float2 p_14, uint n_3)
 {
     float3 c_10 = (float3)0;
     uint i_8 = 0u;
     float d_2 = (float)0;
 
-    const float2 _e4 = wallUV(p_13);
+    const float2 _e4 = wallUV(p_14);
     float4 _e6 = wall.SampleLevel(samp, _e4, 0.0);
     c_10 = _e6.xyz;
     bool loop_init_16 = true;
@@ -1162,7 +1169,7 @@ float3 scene(float2 p_13, uint n_3)
             if ((kind < 2.0)) {
                 float3 _e22 = c_10;
                 uint _e23 = i_8;
-                const float3 _e24 = glass(p_13, _e22, _e23);
+                const float3 _e24 = glass(p_14, _e22, _e23);
                 c_10 = _e24;
             } else {
                 if ((kind == 4.0)) {
@@ -1170,7 +1177,7 @@ float3 scene(float2 p_13, uint n_3)
                     uint _e30 = i_8;
                     Slab _e32 = G.slabs[_e30];
                     uint _e33 = i_8;
-                    const float3 _e34 = barBody(p_13, _e27, _e32, _e33);
+                    const float3 _e34 = barBody(p_14, _e27, _e32, _e33);
                     c_10 = _e34;
                 } else {
                     if ((kind == 2.0)) {
@@ -1180,10 +1187,10 @@ float3 scene(float2 p_13, uint n_3)
                         float4 rect_1 = G.slabs[_e45].rect;
                         uint _e51 = i_8;
                         float r_3 = G.slabs[_e51].style.y;
-                        const float3 _e56 = pill(p_13, rect_1);
+                        const float3 _e56 = pill(p_14, rect_1);
                         d_2 = _e56.x;
                         if ((r_3 > 0.0)) {
-                            const float3 _e71 = sdBox(((p_13 - rect_1.xy) - (rect_1.zw * 0.5)), (rect_1.zw * 0.5), r_3, 2.6);
+                            const float3 _e71 = sdBox(((p_14 - rect_1.xy) - (rect_1.zw * 0.5)), (rect_1.zw * 0.5), r_3, 2.6);
                             d_2 = _e71.x;
                         }
                         float3 _e73 = c_10;
@@ -1199,7 +1206,7 @@ float3 scene(float2 p_13, uint n_3)
     return _e83;
 }
 
-float4 label(float2 p_14)
+float4 label(float2 p_15)
 {
     float2 q_1 = (float2)0;
     bool under_3 = false;
@@ -1209,7 +1216,7 @@ float4 label(float2 p_14)
     bool local_12 = (bool)0;
     bool local_13 = (bool)0;
 
-    q_1 = p_14;
+    q_1 = p_15;
     bool loop_init_17 = true;
     [loop] while(true) {
         if (!loop_init_17) {
@@ -1233,15 +1240,15 @@ float4 label(float2 p_14)
             }
             bool _e32 = local_11;
             if (_e32) {
-                float2 rel = (p_14 - (s_5.rect.xy + (s_5.rect.zw * 0.5)));
+                float2 rel = (p_15 - (s_5.rect.xy + (s_5.rect.zw * 0.5)));
                 if (all((abs(rel) <= (s_5.rect.zw * 0.5)))) {
-                    q_1 = ((p_14 - rel) + (rel * s_5.style.z));
+                    q_1 = ((p_15 - rel) + (rel * s_5.style.z));
                 }
             }
             if ((s_5.style.x == 1.0)) {
-                float2 rel_1 = (p_14 - (s_5.rect.xy + (s_5.rect.zw * 0.5)));
+                float2 rel_1 = (p_15 - (s_5.rect.xy + (s_5.rect.zw * 0.5)));
                 if (all((abs(rel_1) <= (s_5.rect.zw * 0.5)))) {
-                    q_1 = (((p_14 - rel_1) + (rel_1 * s_5.style.z)) - s_5.color.xy);
+                    q_1 = (((p_15 - rel_1) + (rel_1 * s_5.style.z)) - s_5.color.xy);
                     under_3 = true;
                 } else {
                     if ((s_5.color.x != 0.0)) {
@@ -1274,9 +1281,9 @@ float4 label(float2 p_14)
     return _e120;
 }
 
-float3 labelled(float2 p_15, float3 c_11)
+float3 labelled(float2 p_16, float3 c_11)
 {
-    const float4 _e2 = label(p_15);
+    const float4 _e2 = label(p_16);
     return lerp(c_11, _e2.xyz, _e2.w);
 }
 
@@ -1341,7 +1348,7 @@ PillOut ConstructPillOut(float3 arg0, float3 arg1, float arg2) {
     return ret;
 }
 
-PillOut pillLens(float2 p_16, Slab s_2, uint n_4, float3 cIn_1)
+PillOut pillLens(float2 p_17, Slab s_2, uint n_4, float3 cIn_1)
 {
     float2 e = (float2)0;
     bool local_14 = (bool)0;
@@ -1361,7 +1368,7 @@ PillOut pillLens(float2 p_16, Slab s_2, uint n_4, float3 cIn_1)
     float sc_3 = max(_e6, 1.0);
     bool isPill = (s_2.style.y > 0.5);
     float2 ctr = (s_2.rect.xy + (0.5 * s_2.rect.zw));
-    float2 pc_3 = ((p_16 - ctr) / (sc_3).xx);
+    float2 pc_3 = ((p_17 - ctr) / (sc_3).xx);
     float2 half_8 = ((s_2.rect.zw * 0.5) / (sc_3).xx);
     float short_4 = min(half_8.x, half_8.y);
     const float3 _e34 = pillGeo(pc_3, half_8, s_2.style.z);
@@ -1482,7 +1489,7 @@ PillOut pillLens(float2 p_16, Slab s_2, uint n_4, float3 cIn_1)
         float ends = smoothstep(0.0, 30.0, (half_8.x - abs(pc_3.x)));
         if ((s_2.style.y > 1.5)) {
             float pitch = (bar_2.z / (s_2.style.y + 0.07));
-            float tab = clamp(floor(((((p_16.x - bar_2.x) - (0.5 * bar_2.z)) / pitch) + (0.5 * s_2.style.y))), 0.0, (s_2.style.y - 1.0));
+            float tab = clamp(floor(((((p_17.x - bar_2.x) - (0.5 * bar_2.z)) / pitch) + (0.5 * s_2.style.y))), 0.0, (s_2.style.y - 1.0));
             ax = ((((bar_2.x + (0.5 * bar_2.z)) + (((tab + 0.5) - (0.5 * s_2.style.y)) * pitch)) - ctr.x) / sc_3);
         }
         sx = (pc_3.x / zk);
@@ -1554,7 +1561,7 @@ PillOut pillLens(float2 p_16, Slab s_2, uint n_4, float3 cIn_1)
     res = _e688;
     if (!(isPill)) {
         float3 _e691 = res;
-        const float3 _e692 = labelled(p_16, _e691);
+        const float3 _e692 = labelled(p_17, _e691);
         const PillOut pillout_1 = ConstructPillOut(under_4, _e692, cover_2);
         return pillout_1;
     }
@@ -1565,7 +1572,7 @@ PillOut pillLens(float2 p_16, Slab s_2, uint n_4, float3 cIn_1)
     if ((s_2.style.y > 1.5)) {
         if ((kA < 1.0)) {
             blur_radius = REST_BLUR;
-            const float3 _e739 = scene(p_16, n_4);
+            const float3 _e739 = scene(p_17, n_4);
             blur_radius = BAR_BLUR;
             float y_7 = dot(_e739, float3(0.2126, 0.7152, 0.0722));
             float3 frost = ((lerp((y_7).xxx, _e739, REST_SAT) * REST_GAIN) + (-0.0485).xxx);
@@ -1576,7 +1583,7 @@ PillOut pillLens(float2 p_16, Slab s_2, uint n_4, float3 cIn_1)
         float3 _e764 = res;
         res = (_e764 * (1.0 - (0.78 * (1.0 - kA))));
     }
-    const float4 _e772 = label(p_16);
+    const float4 _e772 = label(p_17);
     const float4 _e773 = selected(_e772);
     float3 _e774 = res;
     res = lerp(_e774, _e773.xyz, (_e773.w * (1.0 - kA)));
@@ -1587,8 +1594,8 @@ PillOut pillLens(float2 p_16, Slab s_2, uint n_4, float3 cIn_1)
 
 float4 vs(uint i : SV_VertexID) : SV_Position
 {
-    float2 p_17 = float2(float(((i << 1u) & 2u)), float((i & 2u)));
-    return float4(((p_17 * 2.0) - (1.0).xx), 0.0, 1.0);
+    float2 p_18 = float2(float(((i << 1u) & 2u)), float((i & 2u)));
+    return float4(((p_18 * 2.0) - (1.0).xx), 0.0, 1.0);
 }
 
 float4 fs(FragmentInput_fs fragmentinput_fs) : SV_Target0
@@ -1601,10 +1608,10 @@ float4 fs(FragmentInput_fs fragmentinput_fs) : SV_Target0
     uint i_1 = 0u;
     bool local = (bool)0;
 
-    float2 p_18 = pos.xy;
+    float2 p_19 = pos.xy;
     float _e4 = G.count;
     uint n_9 = min(naga_f2u32(_e4), 96u);
-    const float3 _e8 = scene(p_18, n_9);
+    const float3 _e8 = scene(p_19, n_9);
     c = _e8;
     bool loop_init_19 = true;
     [loop] while(true) {
@@ -1634,7 +1641,7 @@ float4 fs(FragmentInput_fs fragmentinput_fs) : SV_Target0
                 continue;
             }
             float3 _e40 = c;
-            const PillOut _e41 = pillLens(p_18, s_6, n_9, _e40);
+            const PillOut _e41 = pillLens(p_19, s_6, n_9, _e40);
             c = _e41.under;
             if ((_e41.cover > 0.0)) {
                 out_labels = _e41.c;
@@ -1643,7 +1650,7 @@ float4 fs(FragmentInput_fs fragmentinput_fs) : SV_Target0
         }
     }
     float3 _e51 = c;
-    const float3 _e52 = labelled(p_18, _e51);
+    const float3 _e52 = labelled(p_19, _e51);
     float3 _e53 = out_labels;
     float _e54 = covered;
     return float4(lerp(_e52, _e53, _e54), 1.0);
