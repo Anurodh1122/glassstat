@@ -13,7 +13,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       # tests that need no graphics card (the glass:: tests and tests/*.py need a real GPU and desktop: run locally)
-      - run: cargo test --release --locked -- --skip glass::
+      - run: "cargo test --release --locked -- --skip glass::"
       - run: cargo build --release --locked
       - name: checksum
         shell: pwsh

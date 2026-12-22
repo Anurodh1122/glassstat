@@ -242,6 +242,17 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// An unquoted YAML value ending in ':' makes GitHub reject the whole file.
+    #[test]
+    fn the_release_workflow_has_no_unquoted_trailing_colon() {
+        for line in include_str!("../.github/workflows/release.yml").lines() {
+            let line = line.trim();
+            if let Some(command) = line.strip_prefix("- run: ") {
+                assert!(command.starts_with(['"', '|']) || !command.ends_with(':'), "{line}");
+            }
+        }
+    }
+
 
     #[test]
     fn a_stuck_copy_gives_up_its_name() {
