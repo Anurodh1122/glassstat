@@ -21,10 +21,38 @@ use windows::core::PWSTR;
 const VK_SNAPSHOT: u32 = 0x2C;
 
 static STRIP: AtomicIsize = AtomicIsize::new(0);
-static SINCE: Mutex<Option<Instant>> = Mutex::new(None);
+static SNIP: Mutex<Snip> = Mutex::new(Snip::None);
 
-fn since() -> Option<Instant> {
-    *SINCE.lock().unwrap_or_else(|e| e.into_inner())
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Snip {
+    None,
+    /// The strip shows itself to captures since then.
+    Shown(Instant),
+    /// It is hidden again since then, but the newest picture of the screen may
+    /// be from before.
+    Hidden(Instant),
+}
+
+/// The overlay takes a moment to appear.
+const START: Duration = Duration::from_secs(2);
+/// The snipping tool's own window may stay in front long after the snip (its
+/// overlay froze the screen at the start, so nothing is lost by ending).
+const LONGEST: Duration = Duration::from_secs(15);
+/// Until the screen has been composed without the strip (12 to 32 ms measured).
+const SETTLE: Duration = Duration::from_millis(150);
+
+/// The state that follows; `front`: the snipping tool is in front.
+fn next(now: Instant, state: Snip, front: impl FnOnce() -> bool) -> Snip {
+    match state {
+        Snip::Shown(t) if now - t < START || (now - t < LONGEST && front()) => state,
+        Snip::Shown(_) => Snip::Hidden(now),
+        Snip::Hidden(t) if now - t < SETTLE => state,
+        _ => Snip::None,
+    }
+}
+
+fn state() -> std::sync::MutexGuard<'static, Snip> {
+    SNIP.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// PrtScn, or Win+Shift+S.
@@ -37,10 +65,13 @@ fn down(key: i32) -> bool {
 }
 
 fn show() {
-    *SINCE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
     let strip = HWND(STRIP.load(Ordering::SeqCst) as *mut _);
+    {
+        let mut s = state();
+        *s = Snip::Shown(Instant::now());
+        let _ = unsafe { SetWindowDisplayAffinity(strip, WDA_NONE) };
+    }
     unsafe {
-        let _ = SetWindowDisplayAffinity(strip, WDA_NONE);
         // Windows freezes the screen as soon as the snip starts: the change
         // must have reached the screen by then, and one frame is not enough
         for _ in 0..3 {
@@ -58,7 +89,7 @@ unsafe extern "system" fn on_key(code: i32, wparam: WPARAM, lparam: LPARAM) -> L
     if !is_snip_key(key, down(0x10), down(0x5B) || down(0x5C)) {
         return unsafe { CallNextHookEx(None, code, wparam, lparam) };
     }
-    let again = since().is_some_and(|t| t.elapsed() < Duration::from_millis(600));
+    let again = matches!(*state(), Snip::Shown(t) if t.elapsed() < Duration::from_millis(600));
     show();
     // another hook (a dock app) may take the key and start the snip
     let taken = unsafe { CallNextHookEx(None, code, wparam, lparam) };
@@ -113,17 +144,22 @@ fn snipping_in_front() -> bool {
     name.ends_with("snippingtool.exe") || name.ends_with("screenclippinghost.exe")
 }
 
-/// True while a snip is being taken. Hides the strip from capture again after.
+/// True while a snip is being taken and until the screen can be read without
+/// the strip on it. Hides the strip from capture again after a snip.
 pub fn active() -> bool {
-    let Some(since) = since() else { return false };
-    // the overlay takes a moment to appear, and stays while selecting
-    if since.elapsed() < Duration::from_secs(2) || snipping_in_front() {
-        return true;
+    let mut s = state();
+    let before = *s;
+    *s = next(Instant::now(), before, snipping_in_front);
+    match (before, *s) {
+        (Snip::Shown(_), Snip::Hidden(_)) => {
+            let strip = HWND(STRIP.load(Ordering::SeqCst) as *mut _);
+            let _ = unsafe { SetWindowDisplayAffinity(strip, WDA_EXCLUDEFROMCAPTURE) };
+        }
+        // Windows does not always report the strip's going as a change
+        (Snip::Hidden(_), Snip::None) => super::live::start_afresh(),
+        _ => {}
     }
-    *SINCE.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    let strip = HWND(STRIP.load(Ordering::SeqCst) as *mut _);
-    let _ = unsafe { SetWindowDisplayAffinity(strip, WDA_EXCLUDEFROMCAPTURE) };
-    false
+    *s != Snip::None
 }
 
 /// Stop Windows painting its own title bar over the frameless window, which it
@@ -153,6 +189,20 @@ pub fn no_title_bar(hwnd: HWND) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn after_a_snip_the_screen_is_read_only_once_the_strip_is_off_it() {
+        let t = Instant::now();
+        let shown = Snip::Shown(t);
+        assert_eq!(next(t + START / 2, shown, || false), shown);
+        assert_eq!(next(t + START * 2, shown, || true), shown);
+        let end = t + START;
+        assert_eq!(next(end, shown, || false), Snip::Hidden(end));
+        assert_eq!(next(end + SETTLE / 2, Snip::Hidden(end), || true), Snip::Hidden(end));
+        assert_eq!(next(end + SETTLE, Snip::Hidden(end), || true), Snip::None);
+        // the tool's editor left in front does not freeze the glass for good
+        assert!(matches!(next(t + LONGEST, shown, || true), Snip::Hidden(_)));
+    }
 
     #[test]
     fn the_snip_keys_are_recognised() {

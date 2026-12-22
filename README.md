@@ -24,7 +24,7 @@ The glass is drawn by the shaders of [Glasswright](https://github.com/Anurodh112
 
 ## Install
 1. Download `glassstat.exe` from Releases.
-2. Run `glassstat.exe --install` (one approval prompt). It starts with Windows.
+2. Double-click it and choose **Install** (one approval prompt). It starts with Windows. "Run once" runs it without installing; `glassstat.exe --install` does the same as Install.
 
 The exe is not code-signed, so Windows SmartScreen will warn: "More info", then "Run anyway".
 Uninstall from "Installed apps", or with `glassstat.exe --uninstall`.

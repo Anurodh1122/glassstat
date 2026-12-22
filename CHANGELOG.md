@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.6.1 (2026-12-22)
+- Sensors: every device and driver read (counters, ASUS fans, NVML, drive temperature, battery, CPU
+  temperature, fps trace) runs on a worker with a time limit; a stuck one only hides its reading, never freezes
+  the strip. The CPU temperature driver is loaded only on AMD Zen CPUs outside a virtual machine. The fps trace
+  session is bounded and ended when it fails to open. The release workflow runs the tests without a GPU and
+  attaches a SHA-256 file.
+- Double-clicking a downloaded glassstat.exe now asks: Install / Run once / Cancel (not asked for installed copies, copies with settings beside them, startup entries or test runs).
+- Setup no longer hangs: helper programs (schtasks, reg, powershell) are killed after 15 s; a refused administrator prompt is reported; the copy is retried while the old exe exits; the FPS trace session is ended when other copies are stopped.
+- Glass: after a screenshot the strip could keep a picture of itself and old text inside the glass; fixed. A picture
+  that could not be copied is asked for again, and live capture is retried after a passing failure.
+- A hung graphics driver: the plain strip takes over (one draw stuck for 8 s, or no draw 20 s after the start).
+- Starting GlassStat again shows a hidden installed strip; the tray icon returns after Explorer restarts.
+- Install removes a leftover startup entry of a portable copy; uninstall also works from a copy run elsewhere. A portable copy's startup entry carries `--portable`.
+
 ## 0.6.0 (2026-12-18)
 - The glass is the Glasswright engine's shaders.
 - The icon is rust-coloured, and the README shows it.

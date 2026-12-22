@@ -3,6 +3,7 @@ use std::cell::Cell;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
@@ -67,6 +68,123 @@ fn lost_restart(history: &str, now: u64) -> Option<String> {
     }
     times.push(now);
     Some(times.iter().map(u64::to_string).collect::<Vec<_>>().join(","))
+}
+
+
+/// One draw that has run this long is hung (a driver that never answers): the
+/// plain strip takes over.
+const HANG: Duration = Duration::from_secs(8);
+/// The same for a start that has not begun to draw. Longer: opening a healthy
+/// graphics device took up to 6.5 s here on a first run.
+const HANG_START: Duration = Duration::from_secs(20);
+/// Starts that never drew a frame, in a file beside the settings: from two the
+/// glass is skipped for a day, so a bad driver costs no more waiting.
+const GIVE_UP_AFTER: u32 = 2;
+const GIVE_UP_FOR: u64 = 86_400;
+
+static DREW: AtomicBool = AtomicBool::new(false);
+/// When the running draw began (ms on `clock`, plus one); 0 when none runs.
+static BUSY: AtomicU64 = AtomicU64::new(0);
+
+/// Milliseconds the watchdog has seen pass. Not the wall clock: that runs on
+/// through sleep, and a draw cut by it would look hung on waking.
+static AWAKE: AtomicU64 = AtomicU64::new(0);
+/// The glass has ended by itself: nothing to watch any more.
+static ENDED: AtomicBool = AtomicBool::new(false);
+
+const POLL: Duration = Duration::from_millis(250);
+
+fn clock() -> u64 {
+    AWAKE.load(Ordering::SeqCst)
+}
+
+/// What one poll adds to `AWAKE`: a long gap was sleep or a frozen process.
+fn awake_step(gap: Duration) -> u64 {
+    gap.min(POLL * 2).as_millis() as u64
+}
+
+/// Marks a redraw as running until dropped; the first one finished is the
+/// first frame.
+struct Busy;
+
+impl Busy {
+    fn start() -> Self {
+        BUSY.store(clock() + 1, Ordering::SeqCst);
+        Busy
+    }
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        BUSY.store(0, Ordering::SeqCst);
+        DREW.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Whether the glass is hung: no draw within `HANG_START` of the start, or one
+/// running (since `busy`, ms + 1, 0 = none) for `HANG`.
+fn hung(drew: bool, now: u64, busy: u64) -> bool {
+    if busy != 0 {
+        return now.saturating_sub(busy - 1) >= HANG.as_millis() as u64;
+    }
+    !drew && now >= HANG_START.as_millis() as u64
+}
+
+/// Whether earlier starts that never drew (`text`: their count, `age` seconds
+/// old) mean the glass should not be tried.
+fn give_up(text: &str, age: u64) -> bool {
+    age < GIVE_UP_FOR && text.trim().parse::<u32>().is_ok_and(|n| n >= GIVE_UP_AFTER)
+}
+
+pub fn marker() -> PathBuf {
+    crate::settings_path().with_extension("hang")
+}
+
+/// Ends this copy and starts the plain strip. Runs on its own thread because
+/// the UI thread is the one that is stuck.
+fn watchdog() {
+    let mark = marker();
+    std::thread::spawn(move || {
+        let mut marked = true;
+        loop {
+            let slept = Instant::now();
+            std::thread::sleep(POLL);
+            AWAKE.fetch_add(awake_step(slept.elapsed()), Ordering::SeqCst);
+            if ENDED.load(Ordering::SeqCst) {
+                return;
+            }
+            if marked && DREW.load(Ordering::SeqCst) {
+                marked = false;
+                let _ = std::fs::remove_file(&mark);
+            }
+            if hung(DREW.load(Ordering::SeqCst), clock(), BUSY.load(Ordering::SeqCst)) {
+                break;
+            }
+        }
+        log::write("glass did not draw in time (driver stuck?): continuing as the plain strip");
+        replace_with("GLASSSTAT_PLAIN", "1");
+    });
+}
+
+/// Starts a new copy with this variable set and ends this one outright, though
+/// a thread of it may be stuck in a driver.
+fn replace_with(name: &str, value: &str) -> ! {
+    // the icon would stay until the pointer crosses it; never wait on it
+    std::thread::spawn(crate::tray::remove);
+    std::thread::sleep(Duration::from_millis(300));
+    // a stuck thread can keep this process, and with it the single-instance
+    // name, alive after its end: the new copy needs it
+    crate::release_single();
+    let started = crate::restart_with(name, value);
+    log::write(&format!("new copy started: {started}"));
+    // a normal exit would wait for the stuck thread
+    unsafe {
+        let _ = windows::Win32::System::Threading::TerminateProcess(
+            windows::Win32::System::Threading::GetCurrentProcess(),
+            1,
+        );
+    }
+    std::process::exit(1);
 }
 
 struct Pane {
@@ -285,6 +403,8 @@ impl App {
     fn redraw(&mut self, force: bool, new_text: bool) {
         // switched off: nothing is captured or drawn
         if !self.settings.on && self.shot.is_none() {
+            // nothing to draw is not a hang
+            DREW.store(true, Ordering::SeqCst);
             if let Some(p) = &mut self.pane {
                 (p.capture, p.drawn) = (None, None);
             }
@@ -292,6 +412,7 @@ impl App {
         }
         let Some(p) = &mut self.pane else { return };
         let _time = log::stage("redraw");
+        let _busy = Busy::start();
         let mut text_due = new_text;
         let font = &self.font;
         let screens = placement::monitors();
@@ -330,11 +451,23 @@ impl App {
             // no bend, no colour split, well blurred
             (look[0], look[2], look[3], look[4]) = (0.0, 0.0, 0.85, 0.9);
         }
+        // a snip makes the strip visible: reading now would show it inside itself
+        let snipping = snip::active() && p.drawn.is_some();
         // behind a game or a full-screen video, do not copy the screen at all
-        let still = self.shot.is_none()
-            && self.settings.graphics == graphics::AUTO
-            && live::hwnd(&p.window).is_some_and(graphics::full_screen_on);
+        let still = still_now(snipping, p.still, || {
+            self.shot.is_none()
+                && self.settings.graphics == graphics::AUTO
+                && live::hwnd(&p.window).is_some_and(graphics::full_screen_on)
+        });
+        if !snipping && !self.dragging && p.capture.as_ref().is_some_and(live::Capture::retry_due) {
+            p.capture = None;
+        }
         let stilled = still != p.still;
+        // a new size or capture needs a new picture: after the snip
+        if snipping && ((p.capture.is_none() && !still) || p.gpu.size() != (w, h)) {
+            p.snipped = true;
+            return;
+        }
         if stilled {
             log::write(&format!("full screen in front: {still}"));
             (p.still, p.capture) = (still, None);
@@ -401,8 +534,7 @@ impl App {
         {
             freeze_on(p, m);
         }
-        // a snip makes the strip visible: reading now would show it inside itself
-        let held = snip::active() && !p.frame.is_empty();
+        let held = snipping;
         let fresh = !held && !p.gpu.frozen() && {
             let again = std::mem::take(&mut p.snipped) || p.frame.is_empty();
             let got = take_backdrop(p, (at.x - MARGIN, at.y - MARGIN), again);
@@ -441,6 +573,7 @@ impl App {
         let light = self.pane.as_ref().is_some_and(|p| {
             !self.dragging && !p.still && !p.gpu.frozen() && p.capture.is_some() && !p.frame.is_empty()
         });
+        let _busy = Busy::start();
         let (true, Some(p)) = (light, &mut self.pane) else { return self.redraw(false, false) };
         let Some(d) = p.drawn else { return self.redraw(false, false) };
         if snip::active() {
@@ -462,6 +595,7 @@ impl App {
     /// wait for the GPU, then move the window (`tests/drag_lag.py` measures how
     /// far the picture is from the window).
     fn step(&mut self, cursor: (i32, i32)) {
+        let _busy = Busy::start();
         let _time = log::stage("drag step");
         self.stepped = Instant::now();
         self.pending = None;
@@ -594,9 +728,7 @@ impl App {
         if let Some(history) = lost_restart(&history, now) {
             self.moved = true;
             self.save();
-            if crate::restart_with("GLASSSTAT_STUCK", &history) {
-                std::process::exit(0);
-            }
+            replace_with("GLASSSTAT_STUCK", &history);
         }
     }
 
@@ -673,6 +805,11 @@ impl App {
 
     /// In Auto, a screen driven by the other GPU wants a new copy drawing on it.
     fn follow_screen(&mut self, el: &ActiveEventLoop) {
+        // the wanted driver is not there: a new copy would end up here again
+        if glass::ANY_DRIVER.load(Ordering::SeqCst) {
+            return;
+        }
+        let _busy = Busy::start(); // asks the graphics driver
         let s = &self.settings;
         let (x, y) = graphics::spot(s.x, s.y, s.saved.as_ref(), &placement::monitors());
         let wanted = graphics::driver_at(s.graphics, x, y);
@@ -765,7 +902,7 @@ impl ApplicationHandler<Wake> for App {
                 // twice running, so that waking from sleep does not count
                 if let Some(p) = &mut self.pane {
                     p.quiet = if p.capture.is_some() && live::stalled() { p.quiet + 1 } else { 0 };
-                    if p.quiet == 2 && desktop_reachable() {
+                    if p.quiet > 0 && p.quiet % 2 == 0 && desktop_reachable() {
                         self.unstick();
                     }
                 }
@@ -884,17 +1021,27 @@ impl ApplicationHandler<Wake> for App {
     }
 }
 
+/// Whether something full screen is in front. Not asked during a snip: its own
+/// overlay is full screen, and the picture taken afresh when that goes would
+/// show the strip inside itself, which captures can see then.
+fn still_now(snipping: bool, was: bool, full_screen: impl FnOnce() -> bool) -> bool {
+    if snipping { was } else { full_screen() }
+}
+
 /// While dragged the glass shows one picture of the screen it is over, as the
 /// dock does; taken again only when it crosses to another screen.
 fn freeze_on(p: &mut Pane, m: [i32; 4]) {
-    if p.still || (p.gpu.frozen() && p.frozen_on == Some(m)) {
+    if p.still || snip::active() || (p.gpu.frozen() && p.frozen_on == Some(m)) {
         return;
     }
     let mut all = Vec::new();
     let Some(mut c) = live::Capture::new_on(m[2], m[3], p.gpu.takes_textures()) else { return };
     let gpu = &mut p.gpu;
     let mut frozen = false;
-    match c.take(m[0], m[1], &mut all, true, &mut |t| frozen = gpu.freeze_texture(t)) {
+    match c.take(m[0], m[1], &mut all, true, &mut |t| {
+        frozen = gpu.freeze_texture(t);
+        frozen
+    }) {
         live::Got::Ram => {
             gpu.freeze(&all, m[2] as u32, m[3] as u32);
             frozen = true;
@@ -964,10 +1111,11 @@ fn fixed_readings() -> Readings {
 /// each waits a quarter second, so a few seconds.
 const STUCK: u32 = 12;
 
-/// Count forced reads that brought nothing; true once, when it is time to act.
+/// Count forced reads that brought nothing; true each time it is time to act
+/// (`lost_restart` limits how often that restarts).
 fn stuck(missed: &mut u32, fresh: bool) -> bool {
     *missed = if fresh { 0 } else { missed.saturating_add(1) };
-    *missed == STUCK
+    *missed > 0 && *missed % STUCK == 0
 }
 
 /// False on the lock screen or a UAC prompt, where nothing can be captured.
@@ -1058,6 +1206,23 @@ pub fn run(
     let (Some(font), Ok(events)) = (font, EventLoop::<Wake>::with_user_event().build()) else {
         return false;
     };
+    let _ = menu::startup_cached(); // read now, so the menu never waits for it
+    if shot.is_none() {
+        let mark = marker();
+        let age = std::fs::metadata(&mark)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .map_or(u64::MAX, |d| d.as_secs());
+        let text = std::fs::read_to_string(&mark).unwrap_or_default();
+        if give_up(&text, age) {
+            log::write("glass hung on earlier starts: plain strip for now");
+            return false;
+        }
+        let n = text.trim().parse::<u32>().unwrap_or(0).saturating_add(1);
+        let _ = std::fs::write(&mark, n.to_string());
+        watchdog();
+    }
     let proxy = events.create_proxy();
     live::set_waker(move || {
         let _ = proxy.send_event(Wake::Backdrop);
@@ -1103,12 +1268,58 @@ pub fn run(
         dump_at: std::env::var_os("GLASSSTAT_DUMP").map(|f| (Instant::now() + Duration::from_millis(6500), f.into())),
     };
     app.follow_dock();
-    events.run_app(&mut app).is_ok() && app.started
+    let watched = app.shot.is_none();
+    let ran = events.run_app(&mut app).is_ok() && app.started;
+    ENDED.store(true, Ordering::SeqCst);
+    if watched {
+        // it ended by itself, so it did not hang
+        let _ = std::fs::remove_file(marker());
+    }
+    // the tray icon and shortcut report to the event loop that is gone now:
+    // a new copy runs the plain strip with its own
+    if !ran && watched && crate::restart_with("GLASSSTAT_PLAIN", "1") {
+        log::write("glass could not start: continuing as the plain strip");
+        return true;
+    }
+    ran
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_glass_that_never_draws_or_stalls_is_hung() {
+        assert!(!hung(false, 10_000, 0));
+        assert!(hung(false, 20_000, 0));
+        assert!(!hung(true, 600_000, 0)); // idle for hours is fine
+        assert!(!hung(true, 600_000, 599_000 + 1)); // a draw begun 1 s ago
+        assert!(hung(true, 600_000, 590_000 + 1)); // a draw stuck for 10 s
+        assert!(hung(false, 20_000, 1)); // stuck in the very first draw
+    }
+
+    #[test]
+    fn a_snips_own_overlay_is_not_a_full_screen_program() {
+        assert!(!still_now(true, false, || true));
+        assert!(still_now(true, true, || false));
+        assert!(still_now(false, false, || true) && !still_now(false, true, || false));
+    }
+
+    #[test]
+    fn sleep_does_not_count_as_a_hang() {
+        let night = Duration::from_secs(8 * 3600);
+        assert!(!hung(true, 1000 + awake_step(night), 1000 + 1));
+        assert_eq!(awake_step(POLL), 250);
+    }
+
+    #[test]
+    fn two_hung_starts_skip_the_glass_for_a_day() {
+        assert!(!give_up("", 5));
+        assert!(!give_up("1", 5));
+        assert!(give_up("2", 5));
+        assert!(!give_up("2", GIVE_UP_FOR + 1));
+        assert!(!give_up("junk", 5));
+    }
 
     #[test]
     fn white_text_gets_a_dark_rim() {
@@ -1135,10 +1346,10 @@ mod tests {
     }
 
     #[test]
-    fn a_capture_that_brings_nothing_is_acted_on_once() {
+    fn a_capture_that_brings_nothing_is_acted_on_now_and_then() {
         let mut missed = 0;
         let acts: Vec<bool> = (0..30).map(|_| super::stuck(&mut missed, false)).collect();
-        assert_eq!(acts.iter().filter(|a| **a).count(), 1);
+        assert_eq!(acts.iter().filter(|a| **a).count(), 2);
         assert!(acts[super::STUCK as usize - 1]);
         assert!(!super::stuck(&mut missed, true) && missed == 0);
     }

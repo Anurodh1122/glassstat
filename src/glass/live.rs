@@ -187,6 +187,13 @@ fn hung(step: u8, quiet: Duration) -> bool {
     step != 0 && quiet >= Duration::from_secs(10)
 }
 
+static AFRESH: AtomicBool = AtomicBool::new(false);
+
+/// Read the whole screen again, whatever Windows reported as changed.
+pub fn start_afresh() {
+    AFRESH.store(true, Ordering::SeqCst);
+}
+
 pub fn stalled() -> bool {
     let beat = *BEAT.lock().unwrap_or_else(|e| e.into_inner());
     SHARED.state.load(Ordering::SeqCst) == RUNNING && beat.is_some_and(|t| hung(STEP.load(Ordering::SeqCst), t.elapsed()))
@@ -832,12 +839,13 @@ fn keep_desktops(idle: Duration) -> bool {
 
 /// A read that stays on the GPU: copy into `r.next`, drop it if it equals the
 /// last one handed over (the strip's own presents mark its area changed, and
-/// would otherwise loop), else hand it to the slot. True if handed over.
-fn hand_on_gpu(d: &Desktop, r: &mut Reader, at: (i32, i32), size: (i32, i32), forced: bool, compare: &mut Option<Compare>) -> bool {
+/// would otherwise loop), else hand it to the slot. True if handed over; None
+/// if the texture cannot be shared.
+fn hand_on_gpu(d: &Desktop, r: &mut Reader, at: (i32, i32), size: (i32, i32), forced: bool, compare: &mut Option<Compare>) -> Option<bool> {
     if !d.read_gpu(at, size, &mut r.next, true) {
-        return false;
+        return None;
     }
-    let Some(next) = &r.next else { return false };
+    let next = r.next.as_ref()?;
     if !forced && let Some(prev) = &r.prev {
         if compare.is_none() {
             *compare = Compare::new(&d.device, &d.context).ok();
@@ -846,12 +854,12 @@ fn hand_on_gpu(d: &Desktop, r: &mut Reader, at: (i32, i32), size: (i32, i32), fo
         let same = compare.as_mut().is_some_and(|c| c.differ(&d.device, &d.context, next, prev, size).is_ok_and(|x| !x));
         if same {
             drop(crate::log::stage("read unchanged, dropped"));
-            return false;
+            return Some(false);
         }
     }
-    let Some(theirs) = next.theirs.clone() else { return false };
+    let theirs = next.theirs.clone()?;
     let mut guard = slots();
-    let Some(s) = guard.iter_mut().find(|s| s.id == r.id && s.size == size) else { return false };
+    let Some(s) = guard.iter_mut().find(|s| s.id == r.id && s.size == size) else { return Some(false) };
     s.tex = Some(Tex(theirs));
     s.fresh = true;
     s.filled_at = at;
@@ -859,7 +867,7 @@ fn hand_on_gpu(d: &Desktop, r: &mut Reader, at: (i32, i32), size: (i32, i32), fo
     drop(guard);
     // `next` is now in the slot: write into the other one next time
     std::mem::swap(&mut r.next, &mut r.prev);
-    true
+    Some(true)
 }
 /// For a read to RAM: copy the region on the GPU into `r.next` and compare it
 /// with the last one handed over. Some(true): unchanged, nothing to read.
@@ -1008,6 +1016,9 @@ fn worker() {
         let mut new = vec![false; screens.len()];
         let mut lost = false;
         let mut wait = 10;
+        if AFRESH.swap(false, Ordering::SeqCst) {
+            desktops.iter_mut().flatten().for_each(Desktop::reopen);
+        }
         for (i, d) in desktops.iter_mut().enumerate() {
             let Some(d) = d else { continue };
             match d.update(std::mem::take(&mut wait), keep[i]) {
@@ -1094,8 +1105,8 @@ fn worker() {
             let Some(d) = &desktops[r.display] else { continue };
             r.done = Some(at);
             r.read_at = Instant::now();
-            if on_gpu {
-                filled |= hand_on_gpu(d, r, at, size, forced, &mut compare);
+            if on_gpu && let Some(handed) = hand_on_gpu(d, r, at, size, forced, &mut compare) {
+                filled |= handed;
                 continue;
             }
             // compared on the GPU first, so a frame that changed nothing here (the
@@ -1210,9 +1221,27 @@ pub struct Capture {
     /// GDI only: the last pixels handed out, to skip unchanged ones.
     last: Vec<u8>,
     presented: i64,
+    made: Instant,
+}
+
+/// Captures in a row that had to use GDI.
+static GDI_ROW: AtomicU32 = AtomicU32::new(0);
+
+/// How long the `row`th GDI capture in a row is kept before duplication is
+/// tried again: it also fails for a passing reason (lock screen, UAC, sign-in),
+/// and GDI follows the screen only once per reading. None: it never works here.
+fn gdi_for(row: u32) -> Option<Duration> {
+    (1..=6).contains(&row).then(|| Duration::from_secs(5 << row))
 }
 
 impl Capture {
+    /// On GDI for long enough: worth making a new one.
+    pub fn retry_due(&self) -> bool {
+        self.gdi.is_some()
+            && SHARED.state.load(Ordering::SeqCst) == FAILED
+            && gdi_for(GDI_ROW.load(Ordering::SeqCst)).is_some_and(|t| self.made.elapsed() >= t)
+    }
+
     /// GLASSSTAT_CAPTURE=gdi forces the fallback (for comparison).
     pub fn new(width: i32, height: i32) -> Option<Self> {
         Self::new_on(width, height, false)
@@ -1221,7 +1250,7 @@ impl Capture {
     /// `gpu`: the renderer takes textures from the shared device (`share`).
     pub fn new_on(width: i32, height: i32, gpu: bool) -> Option<Self> {
         let force_gdi = std::env::var("GLASSSTAT_CAPTURE").is_ok_and(|v| v == "gdi");
-        let mut c = Self { width, height, id: 0, gdi: None, last: Vec::new(), presented: 0 };
+        let mut c = Self { width, height, id: 0, gdi: None, last: Vec::new(), presented: 0, made: Instant::now() };
         if !force_gdi {
             c.id = NEXT_ID.fetch_add(1, Ordering::SeqCst);
             let slot = Slot {
@@ -1240,9 +1269,11 @@ impl Capture {
             slots().push(slot);
             SHARED.signal.notify_all();
             if start() {
+                GDI_ROW.store(0, Ordering::SeqCst);
                 return Some(c);
             }
             c.leave();
+            GDI_ROW.fetch_add(1, Ordering::SeqCst);
         }
         c.gdi = Some(Gdi::new(width, height)?);
         Some(c)
@@ -1275,13 +1306,14 @@ impl Capture {
     /// the screen, except that `force` (first frame, after a rebuild) waits up
     /// to a quarter second for a fresh read. `bgra`'s old buffer is recycled.
     pub fn grab(&mut self, x: i32, y: i32, bgra: &mut Vec<u8>, force: bool) -> bool {
-        self.take(x, y, bgra, force, &mut |_| {}) == Got::Ram
+        self.take(x, y, bgra, force, &mut |_| true) == Got::Ram
     }
 
     /// `grab`, for a renderer that also takes textures: pixels read on the
     /// GPU go to `gpu`, called while the capture thread cannot write that
-    /// texture (it must only queue a copy from it).
-    pub fn take(&mut self, x: i32, y: i32, bgra: &mut Vec<u8>, force: bool, gpu: &mut dyn FnMut(&ID3D11Texture2D)) -> Got {
+    /// texture (it must only queue a copy from it). False from it: not taken,
+    /// so the same pixels are handed over again.
+    pub fn take(&mut self, x: i32, y: i32, bgra: &mut Vec<u8>, force: bool, gpu: &mut dyn FnMut(&ID3D11Texture2D) -> bool) -> Got {
         if self.id != 0 && SHARED.state.load(Ordering::SeqCst) == FAILED {
             self.leave();
             self.gdi = Gdi::new(self.width, self.height);
@@ -1317,8 +1349,11 @@ impl Capture {
         self.presented = s.presented;
         if let Some(t) = s.tex.take() {
             // under the lock: the worker writes only a texture not in a slot
-            gpu(&t.0);
-            return Got::Gpu;
+            if gpu(&t.0) {
+                return Got::Gpu;
+            }
+            s.want = true;
+            return Got::Nothing;
         }
         std::mem::swap(&mut s.buf, bgra);
         Got::Ram
@@ -1365,6 +1400,14 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_failed_duplication_is_tried_again_but_not_for_ever() {
+        assert_eq!(gdi_for(0), None); // forced GDI
+        assert_eq!(gdi_for(1), Some(Duration::from_secs(10)));
+        assert!(gdi_for(6) > gdi_for(2));
+        assert_eq!(gdi_for(7), None);
+    }
 
     #[test]
     fn a_short_pause_keeps_the_duplication() {

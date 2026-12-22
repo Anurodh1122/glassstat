@@ -182,6 +182,9 @@ pub fn spawn(picked: impl Fn() + Send + Sync + 'static) {
             return;
         };
         WINDOW.store(hwnd.0 as isize, Ordering::SeqCst);
+        // with administrator rights Explorer's message would be kept from us, and
+        // the icon gone after Explorer restarts (or starts later than we do)
+        let _ = ChangeWindowMessageFilterEx(hwnd, TASKBAR_CREATED.load(Ordering::Relaxed), MSGFLT_ALLOW, None);
         let settings = crate::load();
         SHOWN.store(settings.on, Ordering::SeqCst);
         let _ = Shell_NotifyIconW(NIM_ADD, &data(hwnd));

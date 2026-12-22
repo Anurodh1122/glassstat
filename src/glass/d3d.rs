@@ -522,20 +522,21 @@ impl D3d {
         self.blur_due = true;
     }
 
-    /// New pixels from behind the window, as a texture of this device.
-    pub fn backdrop_texture(&mut self, t: &ID3D11Texture2D) {
+    /// New pixels from behind the window, as a texture of this device. False if
+    /// they could not be copied: they have to come again.
+    pub fn backdrop_texture(&mut self, t: &ID3D11Texture2D) -> bool {
         if self.lost() {
-            return;
+            return true;
         }
         let _time = crate::log::stage("backdrop gpu copy");
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { t.GetDesc(&mut desc) };
         if (desc.Width, desc.Height) != self.live.size() {
-            return;
+            return true;
         }
-        if copy_shared(&self.context, &self.live.sharp.tex, t) {
-            self.blur_due = true;
-        }
+        let copied = copy_shared(&self.context, &self.live.sharp.tex, t);
+        self.blur_due |= copied;
+        copied
     }
 
     /// Text, frame sized RGBA.

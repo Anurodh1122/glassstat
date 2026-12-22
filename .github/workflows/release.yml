@@ -4,13 +4,22 @@ on:
     tags: ['v*']
 permissions:
   contents: write
+env:
+  # the C runtime goes inside the exe (also set in .cargo/config.toml)
+  RUSTFLAGS: -C target-feature=+crt-static
 jobs:
   build:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+      # tests that need no graphics card (the glass:: tests and tests/*.py need a real GPU and desktop: run locally)
+      - run: cargo test --release --locked -- --skip glass::
       - run: cargo build --release --locked
-      # the GPU tests and tests/*.py need a real graphics card and desktop: run those locally
-      - run: gh release create "$env:GITHUB_REF_NAME" target/release/glassstat.exe --generate-notes
+      - name: checksum
+        shell: pwsh
+        run: |
+          $h = (Get-FileHash target/release/glassstat.exe -Algorithm SHA256).Hash.ToLower()
+          "$h *glassstat.exe" | Set-Content -Encoding ascii target/release/glassstat.exe.sha256
+      - run: gh release create "$env:GITHUB_REF_NAME" target/release/glassstat.exe target/release/glassstat.exe.sha256 --generate-notes
         env:
           GH_TOKEN: ${{ github.token }}

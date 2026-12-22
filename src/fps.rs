@@ -26,7 +26,8 @@ unsafe extern "system" fn event(record: *mut EVENT_RECORD) {
     if is_present(header.ProviderId, header.EventDescriptor.Id)
         && let Ok(mut frames) = FRAMES.lock()
     {
-        *frames.get_or_insert_default().entry(header.ProcessId).or_default() += 1;
+        let n = frames.get_or_insert_default().entry(header.ProcessId).or_default();
+        *n = n.saturating_add(1);
     }
 }
 
@@ -43,6 +44,11 @@ fn properties() -> Box<Properties> {
     x.p.Wnode.Flags = WNODE_FLAG_TRACED_GUID;
     x.p.Wnode.ClientContext = 1;
     x.p.LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
+    // small and bounded: a slow reader loses events instead of using memory
+    x.p.BufferSize = 16;
+    x.p.MinimumBuffers = 2;
+    x.p.MaximumBuffers = 8;
+    x.p.FlushTimer = 1;
     x.p.LoggerNameOffset = std::mem::offset_of!(Properties, name) as u32;
     x
 }
@@ -87,7 +93,10 @@ impl Fps {
                 );
             }
         }
-        std::thread::spawn(|| unsafe {
+        // the trace is opened on its own thread; if that fails the session is
+        // ended now instead of running until the process dies
+        let (told, opened) = std::sync::mpsc::channel();
+        std::thread::spawn(move || unsafe {
             let mut name: Vec<u16> = "glassstat-fps\0".encode_utf16().collect();
             let mut log = EVENT_TRACE_LOGFILEW {
                 LoggerName: PWSTR(name.as_mut_ptr()),
@@ -97,10 +106,18 @@ impl Fps {
                 PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
             log.Anonymous2.EventRecordCallback = Some(event);
             let trace = OpenTraceW(&mut log);
-            // returns when the session is stopped
-            let _ = ProcessTrace(&[trace], None, None);
-            let _ = CloseTrace(trace);
+            let ok = trace_opened(trace.Value);
+            let _ = told.send(ok);
+            if ok {
+                // returns when the session is stopped
+                let _ = ProcessTrace(&[trace], None, None);
+                let _ = CloseTrace(trace);
+            }
         });
+        if !opened.recv_timeout(std::time::Duration::from_secs(5)).unwrap_or(false) {
+            stop();
+            return None;
+        }
         Some(Self { since: Instant::now() })
     }
 
@@ -113,6 +130,17 @@ impl Fps {
         let mut pid = 0;
         unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid)) };
         rate(*frames.get(&pid)?, seconds)
+    }
+}
+
+/// `OpenTrace` answers INVALID_PROCESSTRACE_HANDLE (all ones) on failure.
+fn trace_opened(handle: u64) -> bool {
+    handle != u64::MAX && handle != u64::from(u32::MAX)
+}
+
+impl Drop for Fps {
+    fn drop(&mut self) {
+        stop();
     }
 }
 
@@ -130,5 +158,14 @@ mod tests {
         assert!(!is_present(DXGI, 43) && !is_present(D3D9, 42));
         assert_eq!(rate(120, 2.0), Some(60.0));
         assert_eq!(rate(0, 1.0), None);
+    }
+
+    #[test]
+    fn a_trace_that_did_not_open_is_not_left_running() {
+        assert!(!trace_opened(u64::MAX) && !trace_opened(u64::from(u32::MAX)));
+        assert!(trace_opened(0x1234));
+        // the session is bounded: a few small buffers, flushed every second
+        let p = properties();
+        assert!(p.p.MaximumBuffers <= 8 && p.p.FlushTimer == 1 && p.p.BufferSize == 16);
     }
 }

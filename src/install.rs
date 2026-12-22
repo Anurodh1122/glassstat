@@ -3,7 +3,8 @@
 //! with full rights, so Windows asks for approval only once.
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -45,16 +46,50 @@ pub fn settings_path() -> PathBuf {
 }
 
 fn installed() -> bool {
-    std::env::current_exe().is_ok_and(|e| e.parent().is_some_and(|p| p == folder()))
+    std::env::current_exe().is_ok_and(|e| e.parent().is_some_and(|p| same_path(p, &folder())))
 }
 
-fn run(program: &str, args: &[&str]) -> Option<Output> {
+/// Windows gives the path as it was typed at the start: case means nothing.
+fn same_path(a: &Path, b: &Path) -> bool {
+    a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+}
+
+/// Longest a helper program (schtasks, reg, powershell) may take before it is killed:
+/// a blocked one must not freeze the setup.
+const LIMIT: Duration = Duration::from_secs(15);
+
+/// Runs `command` and waits at most `limit`; None if it could not start or had to be killed.
+fn run_limited(mut command: Command, limit: Duration) -> Option<std::process::ExitStatus> {
+    let mut child = command
+        .creation_flags(NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) if start.elapsed() < limit => std::thread::sleep(Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+fn run(program: &str, args: &[&str]) -> Option<std::process::ExitStatus> {
     let system = var("SystemRoot").join("System32");
-    Command::new(system.join(program)).args(args).creation_flags(NO_WINDOW).output().ok()
+    let mut command = Command::new(system.join(program));
+    command.args(args);
+    run_limited(command, LIMIT)
 }
 
 fn ok(program: &str, args: &[&str]) -> bool {
-    run(program, args).is_some_and(|o| o.status.success())
+    run(program, args).is_some_and(|o| o.success())
 }
 
 fn task_exists() -> bool {
@@ -62,7 +97,8 @@ fn task_exists() -> bool {
 }
 
 /// The logon task. `schtasks`' own defaults would not start it on battery and
-/// would end it after three days, so it is described in full.
+/// would end it after three days, so it is described in full. A second start
+/// must run (`Parallel`): it tells the first to show itself, then ends.
 fn task_xml(exe: &str, user: &str) -> String {
     let text = |t: &str| t.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
     let (exe, user) = (text(exe), text(user));
@@ -72,7 +108,7 @@ fn task_xml(exe: &str, user: &str) -> String {
   <Triggers><LogonTrigger><UserId>{user}</UserId></LogonTrigger></Triggers>
   <Principals><Principal id="Author"><UserId>{user}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>
   <Settings>
-    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <MultipleInstancesPolicy>Parallel</MultipleInstancesPolicy>
     <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
     <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
     <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
@@ -112,7 +148,7 @@ pub fn set_start_with_windows(on: bool) {
     if on && task {
         create_task(&exe);
     } else if on {
-        let line = format!("\"{}\"", exe.display());
+        let line = format!("\"{}\" --portable", exe.display());
         ok("reg.exe", &["add", RUN, "/v", NAME, "/d", &line, "/f"]);
     }
     if !on {
@@ -128,21 +164,64 @@ pub fn hand_over_to_task() -> bool {
 }
 
 fn say(text: &str, style: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
-    unsafe { MessageBoxW(None, &HSTRING::from(text), w!("GlassStat"), style) }
+    unsafe { MessageBoxW(None, &HSTRING::from(text), w!("GlassStat"), style | MB_TOPMOST) }
 }
 
-/// Runs this again with admin rights, which Windows asks about.
-fn elevate(flag: &str) {
-    let Ok(exe) = std::env::current_exe() else { return };
-    unsafe {
-        ShellExecuteW(None, w!("runas"), &HSTRING::from(exe.as_os_str()), &HSTRING::from(flag), None, SW_SHOWNORMAL);
+/// Runs this again with admin rights, which Windows asks about. False if it was refused.
+fn elevate(flag: &str) -> bool {
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let result = unsafe {
+        ShellExecuteW(None, w!("runas"), &HSTRING::from(exe.as_os_str()), &HSTRING::from(flag), None, SW_SHOWNORMAL)
+    };
+    result.0 as usize > 32
+}
+
+fn elevate_or_say(flag: &str) {
+    if !elevate(flag) {
+        say("Administrator approval was not given, so nothing was changed.", MB_ICONWARNING);
+    }
+}
+
+/// Whether to offer the install on a start with no arguments: only a copy that
+/// is not installed, has no settings beside it, was not started by a startup
+/// entry or test, and is not installed elsewhere.
+pub fn should_offer(args: usize, in_installed_folder: bool, test_env: bool, ini_beside: bool, run_key: bool) -> bool {
+    args == 1 && !in_installed_folder && !test_env && !ini_beside && !run_key
+}
+
+/// The choice on first start of a downloaded copy. True if it handled the start (installed or cancelled).
+pub fn offer() -> bool {
+    let exe = std::env::current_exe().unwrap_or_default();
+    let test = std::env::vars_os().any(|(k, _)| k.to_string_lossy().starts_with("GLASSSTAT_"));
+    if !should_offer(
+        1,
+        installed(),
+        test,
+        exe.with_extension("ini").exists(),
+        !test && ok("reg.exe", &["query", RUN, "/v", NAME]),
+    ) {
+        return false;
+    }
+    let answer = say(
+        "Install GlassStat?\n\nYes: install it (starts with Windows, asks for administrator approval once).\nNo: run it once without installing.\nCancel: do nothing.",
+        MB_YESNOCANCEL | MB_ICONQUESTION | MB_SETFOREGROUND,
+    );
+    if answer == IDYES {
+        install();
+        true
+    } else {
+        answer != IDNO
     }
 }
 
 fn stop_other_copies() {
+    ok("schtasks.exe", &["/end", "/tn", NAME]);
     let own = format!("PID ne {}", std::process::id());
-    ok("taskkill.exe", &["/f", "/im", "glassstat.exe", "/fi", &own]);
+    // also "glassstat (1).exe", as browsers name a second download
+    ok("taskkill.exe", &["/f", "/fi", "IMAGENAME eq glassstat*", "/fi", &own]);
     ok("taskkill.exe", &["/f", "/im", "win-stats.exe", "/fi", &own]);
+    // a killed copy cannot end its trace session, and a leftover one blocks the next start
+    crate::fps::stop();
     std::thread::sleep(std::time::Duration::from_millis(500));
 }
 
@@ -162,14 +241,31 @@ fn remove_old() {
     let _ = std::fs::remove_dir_all(var("ProgramFiles").join(OLD));
 }
 
+/// A copy over an exe that is still exiting fails for a moment: try again.
+fn copy_retrying(from: &Path, to: &Path) -> bool {
+    retry(10, Duration::from_millis(300), || std::fs::copy(from, to).is_ok())
+}
+
+fn retry(times: u32, wait: Duration, mut attempt: impl FnMut() -> bool) -> bool {
+    for i in 0..times {
+        if attempt() {
+            return true;
+        }
+        if i + 1 < times {
+            std::thread::sleep(wait);
+        }
+    }
+    false
+}
+
 pub fn install() {
     if !crate::elevated() {
-        return elevate("--install");
+        return elevate_or_say("--install");
     }
     let Ok(from) = std::env::current_exe() else { return };
     let to = folder().join("glassstat.exe");
     stop_other_copies();
-    let copied = std::fs::create_dir_all(folder()).is_ok() && (from == to || std::fs::copy(&from, &to).is_ok());
+    let copied = std::fs::create_dir_all(folder()).is_ok() && (same_path(&from, &to) || copy_retrying(&from, &to));
     if !copied {
         say("Could not copy the program to Program Files.", MB_ICONERROR);
         return;
@@ -185,13 +281,15 @@ pub fn install() {
         let _ = std::fs::copy(source, &settings);
     }
     remove_old();
+    // a portable copy may have put itself in the startup list: it would start that copy
+    ok("reg.exe", &["delete", RUN, "/v", NAME, "/f"]);
     let quoted = |p: &Path| p.to_string_lossy().replace('\'', "''");
     let link = format!(
         "$s = (New-Object -ComObject WScript.Shell).CreateShortcut('{}'); $s.TargetPath = '{}'; $s.Save()",
         quoted(&shortcut()),
         quoted(&to)
     );
-    ok(r"WindowsPowerShell\v1.0\powershell.exe", &["-NoProfile", "-Command", &link]);
+    ok(r"WindowsPowerShell\v1.0\powershell.exe", &["-NoProfile", "-NonInteractive", "-Command", &link]);
     let exe = to.to_string_lossy().into_owned();
     let remove = format!("\"{exe}\" --uninstall");
     for (name, value) in [
@@ -204,6 +302,7 @@ pub fn install() {
         ok("reg.exe", &["add", APPS, "/v", name, "/d", value, "/f"]);
     }
     let task = create_task(&to);
+    std::thread::sleep(Duration::from_millis(500));
     let started = task && ok("schtasks.exe", &["/run", "/tn", NAME]);
     say(
         if started {
@@ -217,7 +316,7 @@ pub fn install() {
 
 pub fn uninstall() {
     if !crate::elevated() {
-        return elevate("--uninstall");
+        return elevate_or_say("--uninstall");
     }
     let answer = say("Remove GlassStat. Also delete its settings?", MB_YESNOCANCEL | MB_ICONQUESTION);
     if answer != IDYES && answer != IDNO {
@@ -232,7 +331,9 @@ pub fn uninstall() {
     }
     say("GlassStat is removed.", MB_ICONINFORMATION);
     // a running program cannot delete itself: a command does, a moment later
-    if installed() {
+    if !installed() {
+        let _ = std::fs::remove_dir_all(folder());
+    } else {
         let line = format!("/c ping -n 3 127.0.0.1 >nul & rmdir /s /q \"{}\"", folder().display());
         let system = var("SystemRoot").join("System32");
         let _ = Command::new(system.join("cmd.exe"))
@@ -254,6 +355,50 @@ mod tests {
         };
         assert_eq!(at(r"c:\program files\GlassStat\glassstat.exe"), Path::new(r"C:\Users\a\AppData\Roaming\GlassStat\glassstat.ini"));
         assert_eq!(at(r"E:\x\glassstat.exe"), Path::new(r"E:\x\glassstat.ini"));
+    }
+
+    #[test]
+    fn starting_it_again_reaches_the_running_strip() {
+        assert!(task_xml("x", "y").contains("<MultipleInstancesPolicy>Parallel<"));
+    }
+
+    #[test]
+    fn the_installed_copy_is_known_in_any_case() {
+        assert!(same_path(Path::new(r"c:\program files\glassstat"), Path::new(r"C:\Program Files\GlassStat")));
+        assert!(!same_path(Path::new(r"C:\x"), Path::new(r"C:\Program Files\GlassStat")));
+    }
+
+    #[test]
+    fn a_hung_helper_is_killed_after_the_limit() {
+        let mut c = Command::new(var("SystemRoot").join(r"System32\ping.exe"));
+        c.args(["-n", "30", "127.0.0.1"]);
+        let t = Instant::now();
+        assert!(run_limited(c, Duration::from_millis(500)).is_none());
+        assert!(t.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_quick_helper_returns_its_status() {
+        let mut c = Command::new(var("SystemRoot").join(r"System32\cmd.exe"));
+        c.args(["/c", "exit 0"]);
+        assert!(run_limited(c, Duration::from_secs(10)).is_some_and(|s| s.success()));
+    }
+
+    #[test]
+    fn the_install_is_offered_only_to_a_plain_downloaded_copy() {
+        assert!(should_offer(1, false, false, false, false));
+        assert!(!should_offer(2, false, false, false, false));
+        assert!(!should_offer(1, true, false, false, false));
+        assert!(!should_offer(1, false, true, false, false));
+        assert!(!should_offer(1, false, false, true, false));
+        assert!(!should_offer(1, false, false, false, true));
+    }
+
+    #[test]
+    fn a_busy_copy_target_is_retried() {
+        let mut n = 0;
+        assert!(retry(5, Duration::from_millis(1), || { n += 1; n == 3 }));
+        assert!(!retry(2, Duration::from_millis(1), || false));
     }
 
     #[test]

@@ -143,20 +143,39 @@ fn write(queue: &wgpu::Queue, tex: &wgpu::Texture, pixels: &[u8]) {
     queue.write_texture(tex.as_image_copy(), pixels, layout, size);
 }
 
+/// The wanted driver was missing and any other was taken.
+pub static ANY_DRIVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 impl Gpu {
-    /// `on_lost` is told why, once, if the device is lost later.
-    pub fn new(window: Arc<Window>, on_lost: impl Fn(String) + Send + 'static) -> Option<Self> {
+    fn find(window: &Arc<Window>) -> Option<(wgpu::Instance, wgpu::Surface<'static>, wgpu::Adapter)> {
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
         desc.backends = wgpu::Backends::from_env().unwrap_or(wgpu::Backends::VULKAN);
         let instance = wgpu::Instance::new(desc);
-        let size = window.inner_size();
-        let surface = instance.create_surface(window).ok()?;
+        let surface = instance.create_surface(window.clone()).ok()?;
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::LowPower,
             compatible_surface: Some(&surface),
             ..Default::default()
         }))
         .ok()?;
+        Some((instance, surface, adapter))
+    }
+
+    /// `on_lost` is told why, once, if the device is lost later.
+    pub fn new(window: Arc<Window>, on_lost: impl Fn(String) + Send + 'static) -> Option<Self> {
+        let size = window.inner_size();
+        let (_instance, surface, adapter) = match Self::find(&window) {
+            Some(found) => found,
+            None if std::env::var_os("VK_LOADER_DRIVERS_SELECT").is_some() => {
+                // the chosen make has no Vulkan driver here (DXGI lists it, Vulkan does not):
+                // let the loader use any driver rather than leave no glass
+                crate::log::write("no Vulkan adapter with the chosen driver: trying any driver");
+                unsafe { std::env::remove_var("VK_LOADER_DRIVERS_SELECT") };
+                ANY_DRIVER.store(true, std::sync::atomic::Ordering::SeqCst);
+                Self::find(&window)?
+            }
+            None => return None,
+        };
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             memory_hints: wgpu::MemoryHints::MemoryUsage,
             ..Default::default()
@@ -402,7 +421,11 @@ impl Gpu {
 
     /// Until the GPU has done all that was handed to it.
     pub fn wait(&self) {
-        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        // bounded: a stalled GPU must not hold the UI thread for good
+        let wait = wgpu::PollType::Wait { submission_index: None, timeout: Some(std::time::Duration::from_secs(1)) };
+        if self.device.poll(wait).is_err() {
+            crate::log::write("wgpu: GPU did not finish within 1 s");
+        }
     }
 
     /// The frame as a BMP: the window is hidden from screenshots.
@@ -530,9 +553,10 @@ impl Renderer {
     pub fn backdrop(&mut self, bgra: &[u8]) {
         both!(self, g => g.backdrop(bgra))
     }
-    pub fn backdrop_texture(&mut self, t: &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D) {
-        if let Renderer::D3d(g) = self {
-            g.backdrop_texture(t);
+    pub fn backdrop_texture(&mut self, t: &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D) -> bool {
+        match self {
+            Renderer::D3d(g) => g.backdrop_texture(t),
+            Renderer::Wgpu(_) => false,
         }
     }
     pub fn ink(&self, rgba: &[u8]) {

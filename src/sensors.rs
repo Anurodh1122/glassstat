@@ -1,5 +1,6 @@
 //! Readings, all from a normal (non-admin) process.
 use std::ffi::c_void;
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Devices::DeviceAndDriverInstallation::*;
@@ -255,10 +256,19 @@ fn is_on(id: &[u16]) -> bool {
 
 /// Whether the ASUS driver the fan speeds are read from answers here.
 pub fn has_asus_fans() -> bool {
-    Asus::open().is_some()
+    // opening a device can block on a broken driver: never wait long for it
+    bounded(Duration::from_secs(2), || Asus::open().is_some()).unwrap_or(false)
 }
 
 struct Asus(HANDLE);
+
+impl Drop for Asus {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
 
 impl Asus {
     fn open() -> Option<Self> {
@@ -315,20 +325,28 @@ pub fn fan_rpm(raw: u32) -> Option<f64> {
 
 // ---- Sampler ----
 
+type Triple = (Option<f64>, Option<f64>, Option<f64>);
+
 struct Gpu {
     luid: String,
     /// Dedicated memory, bytes.
     total: u64,
     node: Option<Vec<u16>>,
-    nvml: Option<Nvml>,
-    nvml_tried: bool,
+    /// NVML is loaded and asked on its own thread: a stuck driver only hides
+    /// the GPU readings.
+    nvml: Probe<Triple>,
     worked_at: Option<Instant>,
     read_at: Option<Instant>,
     /// Temperature, clock and power as last read.
-    last: (Option<f64>, Option<f64>, Option<f64>),
+    last: Triple,
 }
 
-pub struct Sampler {
+/// How long a device may take to answer before its readings are hidden.
+const STEADY: Duration = Duration::from_secs(3);
+/// The first answer includes loading a library or a driver.
+const FIRST: Duration = Duration::from_secs(20);
+
+struct Inner {
     pdh: Pdh,
     util: Option<PDH_HCOUNTER>,
     freq: Option<PDH_HCOUNTER>,
@@ -338,28 +356,41 @@ pub struct Sampler {
     engines: Option<PDH_HCOUNTER>,
     memory: Option<PDH_HCOUNTER>,
     gpu: Option<Gpu>,
-    asus: Option<Asus>,
+    asus: Probe<(Option<f64>, Option<f64>)>,
     disk_read: Option<PDH_HCOUNTER>,
     disk_write: Option<PDH_HCOUNTER>,
     disk_idle: Option<PDH_HCOUNTER>,
     net: extra::Net,
-    disk_temp: (Option<Instant>, Option<f64>),
+    disk_temp: Probe<Option<f64>>,
+    battery: Probe<(Option<f64>, Option<f64>)>,
     buf: Vec<u64>,
-    die: Option<CpuTemp>,
-    fps: Option<Fps>,
+    die: Probe<Option<f64>>,
+    fps: Probe<Option<f64>>,
 }
 
-impl Sampler {
-    /// `acpi_temp` reads the ACPI thermal zone; off by default, see README.
-    pub fn new(acpi_temp: bool) -> Option<Self> {
+impl Inner {
+    fn new(acpi_temp: bool) -> Option<Self> {
         let pdh = Pdh::new()?;
         let cpu = r"\Processor Information(_Total)";
         let gpu = find_nvidia().map(|(luid, dev, memory)| Gpu {
             total: memory,
             luid,
             node: find_devnode(dev),
-            nvml: None,
-            nvml_tried: false,
+            nvml: Probe::spawn(STEADY, FIRST, Duration::ZERO, || {
+                let mut nvml = None;
+                let mut tried = false;
+                move || {
+                    if !tried {
+                        tried = true;
+                        nvml = Nvml::load();
+                    }
+                    let mut r = Readings::default();
+                    if let Some(n) = &nvml {
+                        n.sample(&mut r);
+                    }
+                    (r.gpu_temp, r.gpu_ghz, r.gpu_watts)
+                }
+            }),
             worked_at: None,
             read_at: None,
             last: (None, None, None),
@@ -375,25 +406,61 @@ impl Sampler {
             engines: gpu.as_ref().and_then(|_| pdh.add(r"\GPU Engine(*)\Utilization Percentage")),
             memory: gpu.as_ref().and_then(|_| pdh.add(r"\GPU Adapter Memory(*)\Dedicated Usage")),
             gpu,
-            asus: Asus::open(),
+            asus: Probe::spawn(STEADY, FIRST, Duration::ZERO, || {
+                let mut asus = None;
+                let mut tried = false;
+                move || {
+                    if !tried {
+                        tried = true;
+                        asus = Asus::open();
+                    }
+                    match &asus {
+                        Some(a) => (a.cpu_fan_rpm(), a.gpu_fan_rpm()),
+                        None => (None, None),
+                    }
+                }
+            }),
             disk_read: pdh.add(r"\PhysicalDisk(_Total)\Disk Read Bytes/sec"),
             disk_write: pdh.add(r"\PhysicalDisk(_Total)\Disk Write Bytes/sec"),
             disk_idle: pdh.add(r"\PhysicalDisk(*)\% Idle Time"),
             net: extra::Net::default(),
-            disk_temp: (None, None),
+            // drives are asked rarely: temperatures move slowly
+            disk_temp: Probe::spawn(STEADY, FIRST, Duration::from_secs(30), || extra::hottest_disk),
+            battery: Probe::spawn(STEADY, STEADY, Duration::ZERO, || extra::battery),
             buf: Vec::new(),
-            // both need administrator rights
-            die: CpuTemp::open(),
-            fps: Fps::start(),
+            // needs administrator rights, an AMD family 17h+ CPU outside a VM
+            die: Probe::spawn(STEADY, FIRST, Duration::ZERO, || {
+                let mut die = None;
+                let mut tried = false;
+                move || {
+                    if !tried {
+                        tried = true;
+                        die = crate::cputemp::supported().then(CpuTemp::open).flatten();
+                    }
+                    die.as_ref().and_then(CpuTemp::read)
+                }
+            }),
+            fps: Probe::spawn(STEADY, FIRST, Duration::ZERO, || {
+                let mut fps = None;
+                let mut tried = false;
+                move || {
+                    if !tried {
+                        tried = true;
+                        fps = Fps::start();
+                    }
+                    fps.as_mut().and_then(Fps::read)
+                }
+            }),
             pdh,
         };
         s.pdh.collect(); // rate counters need two samples
         Some(s)
     }
 
-    pub fn sample(&mut self) -> Readings {
+    fn sample(&mut self) -> Readings {
         let _time = crate::log::stage("sensors");
         self.pdh.collect();
+        let (cpu_fan, gpu_fan) = self.asus.poll(true).unwrap_or_default();
         let mut r = Readings {
             cpu_pct: Pdh::value(self.util).map(|v| v.min(100.0)),
             cpu_ghz: Pdh::value(self.freq)
@@ -402,25 +469,21 @@ impl Sampler {
             cpu_watts: Pdh::value(self.power).map(|mw| mw / 1000.0).filter(|w| *w > 0.0),
             cpu_temp: self
                 .die
-                .as_ref()
-                .and_then(CpuTemp::read)
+                .poll(true)
+                .flatten()
                 .or_else(|| Pdh::value(self.temp).map(|k| k - 273.15)),
-            fps: self.fps.as_mut().and_then(Fps::read),
-            cpu_fan: self.asus.as_ref().and_then(Asus::cpu_fan_rpm),
-            gpu_fan: self.asus.as_ref().and_then(Asus::gpu_fan_rpm),
+            fps: self.fps.poll(true).flatten(),
+            cpu_fan,
+            gpu_fan,
             disk_read: Pdh::value(self.disk_read),
             disk_write: Pdh::value(self.disk_write),
             disk_active: extra::disk_active(&Pdh::array(self.disk_idle, &mut self.buf)),
             uptime_secs: Some(unsafe { GetTickCount64() } as f64 / 1000.0),
+            disk_temp: self.disk_temp.poll(true).flatten(),
             ..Default::default()
         };
-        // drives are asked rarely: temperatures move slowly
-        if self.disk_temp.0.is_none_or(|t| t.elapsed() >= Duration::from_secs(30)) {
-            self.disk_temp = (Some(Instant::now()), extra::hottest_disk());
-        }
-        r.disk_temp = self.disk_temp.1;
         (r.net_down, r.net_up) = self.net.rates().unzip();
-        (r.battery_pct, r.battery_watts) = extra::battery();
+        (r.battery_pct, r.battery_watts) = self.battery.poll(true).unwrap_or_default();
         let mut m = MEMORYSTATUSEX {
             dwLength: size_of::<MEMORYSTATUSEX>() as u32,
             ..Default::default()
@@ -443,17 +506,19 @@ impl Sampler {
             let since_work = g.worked_at.map(|t| t.elapsed());
             match gpu_access(on, since_work, g.read_at.map(|t| t.elapsed())) {
                 Access::Read => {
-                    if !g.nvml_tried {
-                        g.nvml_tried = true;
-                        g.nvml = Nvml::load();
-                    }
-                    if let Some(n) = &g.nvml {
-                        n.sample(&mut r);
-                        g.last = (r.gpu_temp, r.gpu_ghz, r.gpu_watts);
+                    let v = g.nvml.poll(true);
+                    if v.is_some() {
                         g.read_at = Some(Instant::now());
                     }
+                    // hung: hidden, not the old values for good
+                    g.last = v.unwrap_or_default();
+                    (r.gpu_temp, r.gpu_ghz, r.gpu_watts) = g.last;
                 }
-                Access::Keep => (r.gpu_temp, r.gpu_ghz, r.gpu_watts) = g.last,
+                Access::Keep => {
+                    // the answer to the last request, without a new one
+                    g.last = g.nvml.poll(false).unwrap_or_default();
+                    (r.gpu_temp, r.gpu_ghz, r.gpu_watts) = g.last;
+                }
                 Access::Asleep => {
                     (g.read_at, g.last) = (None, (None, None, None));
                 }
@@ -461,6 +526,134 @@ impl Sampler {
         }
         r.temp_needs_admin = r.cpu_temp.is_none() && !crate::elevated();
         r
+    }
+}
+
+// ---- Bounded device calls ----
+
+/// Runs `f` on its own thread and waits at most `timeout`; None when it did
+/// not finish (the thread is left to its fate). For one-off calls.
+pub fn bounded<R: Send + 'static>(
+    timeout: Duration,
+    f: impl FnOnce() -> R + Send + 'static,
+) -> Option<R> {
+    let (tx, rx) = channel();
+    std::thread::Builder::new()
+        .name("bounded".into())
+        .spawn(move || {
+            let _ = tx.send(f());
+        })
+        .ok()?;
+    rx.recv_timeout(timeout).ok()
+}
+
+/// A reading source that lives on its own thread, so the caller never waits
+/// for a device or driver. `poll` returns the last answer at once; when the
+/// request outstanding is older than the limit the source counts as hung and
+/// its reading is None (no further request goes out until it answers).
+pub struct Probe<R> {
+    ask: Sender<()>,
+    answers: Receiver<R>,
+    last: Option<R>,
+    /// When the unanswered request was sent.
+    sent: Option<Instant>,
+    asked_at: Option<Instant>,
+    answered: bool,
+    limit: Duration,
+    first: Duration,
+    every: Duration,
+}
+
+impl<R: Clone + Send + 'static> Probe<R> {
+    /// `make` runs on the new thread and returns the function that reads
+    /// (so a handle that is not `Send` can live there). `limit` bounds a
+    /// request, `first` the first one, `every` the time between requests.
+    pub fn spawn<W: FnMut() -> R>(
+        limit: Duration,
+        first: Duration,
+        every: Duration,
+        make: impl FnOnce() -> W + Send + 'static,
+    ) -> Self {
+        let (ask, requests) = channel::<()>();
+        let (reply, answers) = channel();
+        let _ = std::thread::Builder::new().name("probe".into()).spawn(move || {
+            let mut work = make();
+            while requests.recv().is_ok() {
+                if reply.send(work()).is_err() {
+                    break;
+                }
+            }
+        });
+        Self { ask, answers, last: None, sent: None, asked_at: None, answered: false, limit, first, every }
+    }
+
+    fn take(&mut self) {
+        while let Ok(v) = self.answers.try_recv() {
+            self.last = Some(v);
+            self.sent = None;
+            self.answered = true;
+        }
+    }
+
+    /// Waits up to `timeout` for the answer to the request in flight.
+    pub fn wait(&mut self, timeout: Duration) {
+        if self.sent.is_some()
+            && let Ok(v) = self.answers.recv_timeout(timeout)
+        {
+            self.last = Some(v);
+            self.sent = None;
+            self.answered = true;
+        }
+    }
+
+    /// The last answer; with `want`, a new request goes out when none is
+    /// in flight and `every` has passed.
+    pub fn poll(&mut self, want: bool) -> Option<R> {
+        self.take();
+        if let Some(t) = self.sent {
+            let allowed = if self.answered { self.limit } else { self.first };
+            return if t.elapsed() > allowed { None } else { self.last.clone() };
+        }
+        if want
+            && self.asked_at.is_none_or(|t| t.elapsed() >= self.every)
+            && self.ask.send(()).is_ok()
+        {
+            let now = Instant::now();
+            (self.sent, self.asked_at) = (Some(now), Some(now));
+        }
+        self.last.clone()
+    }
+}
+
+// ---- Sampler ----
+
+/// All readings come from a worker thread: whatever hangs there (a counter,
+/// a driver) can only hide the readings, never stall the caller.
+pub struct Sampler {
+    probe: Probe<Readings>,
+    started: bool,
+}
+
+impl Sampler {
+    /// `acpi_temp` reads the ACPI thermal zone; off by default, see README.
+    pub fn new(acpi_temp: bool) -> Option<Self> {
+        let probe = Probe::spawn(Duration::from_secs(10), Duration::from_secs(30), Duration::ZERO, move || {
+            let mut inner = Inner::new(acpi_temp);
+            move || inner.as_mut().map(Inner::sample).unwrap_or_default()
+        });
+        Some(Self { probe, started: false })
+    }
+
+    /// The newest reading at once; empty (everything hidden) while the first
+    /// one is not ready or after the worker hung.
+    pub fn sample(&mut self) -> Readings {
+        if !self.started {
+            // the one wait there is, bounded: start-up opens every counter
+            self.started = true;
+            self.probe.poll(true);
+            self.probe.wait(Duration::from_secs(4));
+        }
+        self.probe.poll(true).unwrap_or_default()
     }
 }
 
@@ -491,6 +684,44 @@ mod tests {
             item(3, "luid_0x00000000_0x000000CD", 0, 90.0),
         ];
         assert_eq!(busiest_engine(&items, &a), 35.0);
+    }
+
+    #[test]
+    fn a_hung_device_hides_its_reading_and_never_blocks() {
+        let ms = Duration::from_millis;
+        // a driver call that never returns
+        let mut hung = Probe::spawn(ms(100), ms(100), Duration::ZERO, || || -> u32 {
+            std::thread::sleep(Duration::from_secs(30));
+            1
+        });
+        let t = Instant::now();
+        assert_eq!(hung.poll(true), None);
+        std::thread::sleep(ms(250));
+        assert_eq!(hung.poll(true), None, "hung: hidden");
+        assert!(t.elapsed() < ms(2000), "poll must not wait for the device");
+        // a healthy one answers, and keeps answering
+        let mut ok = Probe::spawn(ms(500), ms(500), Duration::ZERO, || || 7u32);
+        ok.poll(true);
+        ok.wait(ms(500));
+        assert_eq!(ok.poll(true), Some(7));
+        // a call that takes too long gives up
+        assert_eq!(bounded(ms(50), || std::thread::sleep(Duration::from_secs(5))), None);
+        assert_eq!(bounded(ms(500), || 3), Some(3));
+    }
+
+    #[test]
+    fn a_probe_asks_no_more_often_than_every() {
+        let ms = Duration::from_millis;
+        let n = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let c = n.clone();
+        let mut p = Probe::spawn(ms(500), ms(500), Duration::from_secs(60), move || {
+            move || c.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        });
+        for _ in 0..5 {
+            p.poll(true);
+            std::thread::sleep(ms(30));
+        }
+        assert_eq!(n.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[test]

@@ -78,21 +78,47 @@ pub fn needs_restart(wanted: Option<&str>, loaded: &str) -> bool {
     wanted.is_some_and(|w| w != loaded)
 }
 
-/// Waits for the next refresh of the screen the window is on.
+/// Waits for the next refresh of the screen the window is on, for at most
+/// `VBLANK_LIMIT`. `WaitForVBlank` can block for good (display asleep, remote
+/// session, a driver without vblank), so it runs on a helper thread; after one
+/// miss it is not used again.
 pub fn wait_vblank(window: HWND) {
-    use std::cell::RefCell;
-    use windows::Win32::Graphics::Dxgi::IDXGIOutput;
-    thread_local!(static OUTPUT: RefCell<Option<(isize, IDXGIOutput)>> = const { RefCell::new(None) });
-    let monitor = unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) };
-    OUTPUT.with_borrow_mut(|kept| {
-        if kept.as_ref().is_none_or(|k| k.0 != monitor.0 as isize) {
-            *kept = unsafe { output_of(monitor) }.map(|o| (monitor.0 as isize, o));
-        }
-        if let Some((_, output)) = kept {
-            let _ = unsafe { output.WaitForVBlank() };
-        }
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::{Sender, SyncSender, channel, sync_channel};
+    use std::sync::{Mutex, OnceLock};
+    static BROKEN: AtomicBool = AtomicBool::new(false);
+    static HELPER: OnceLock<Mutex<(Sender<isize>, std::sync::mpsc::Receiver<()>)>> = OnceLock::new();
+    if BROKEN.load(Ordering::Relaxed) {
+        return;
+    }
+    let monitor = unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) }.0 as isize;
+    let helper = HELPER.get_or_init(|| {
+        let (ask, asked) = channel::<isize>();
+        let (answer, answered): (SyncSender<()>, _) = sync_channel(1);
+        std::thread::spawn(move || {
+            let mut kept: Option<(isize, windows::Win32::Graphics::Dxgi::IDXGIOutput)> = None;
+            while let Ok(m) = asked.recv() {
+                if kept.as_ref().is_none_or(|k| k.0 != m) {
+                    kept = unsafe { output_of(HMONITOR(m as *mut _)) }.map(|o| (m, o));
+                }
+                if let Some((_, output)) = &kept {
+                    let _ = unsafe { output.WaitForVBlank() };
+                }
+                if answer.send(()).is_err() {
+                    break;
+                }
+            }
+        });
+        Mutex::new((ask, answered))
     });
+    let Ok(h) = helper.lock() else { return };
+    if h.0.send(monitor).is_err() || h.1.recv_timeout(VBLANK_LIMIT).is_err() {
+        BROKEN.store(true, Ordering::Relaxed);
+        crate::log::write("vblank wait did not return: not waiting for it any more");
+    }
 }
+
+const VBLANK_LIMIT: std::time::Duration = std::time::Duration::from_millis(250);
 
 unsafe fn output_of(monitor: HMONITOR) -> Option<windows::Win32::Graphics::Dxgi::IDXGIOutput> {
     let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.ok()?;

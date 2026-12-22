@@ -142,7 +142,10 @@ pub fn apply(s: &mut Settings, id: usize) -> Action {
         LOCK_ORDER => s.toggle_order_lock(),
         SHOW => s.on = !s.on,
         STARTUP => {
-            crate::install::set_start_with_windows(!crate::install::starts_with_windows());
+            let on = !startup_cached();
+            *STARTUP_STATE.lock().unwrap_or_else(|e| e.into_inner()) = Some(on);
+            // schtasks and reg can take seconds: never on the UI thread
+            std::thread::spawn(apply_startup);
             return Action::None;
         }
         CLICK_THROUGH => s.click_through = !s.click_through,
@@ -287,7 +290,7 @@ pub fn show(hwnd: HWND, s: &mut Settings) -> Action {
         let Ok(menu) = CreatePopupMenu() else { return Action::None };
         let mut menus = vec![menu];
         let mut ids = vec![SHOW, TOPMOST, CLICK_THROUGH, LOCK_ORDER];
-        let (percent, watts) = extra::battery();
+        let (percent, watts) = crate::sensors::bounded(std::time::Duration::from_millis(500), extra::battery).unwrap_or((None, None));
         let gpus = graphics::present();
         let has = Present {
             battery: percent.is_some() || watts.is_some(),
@@ -330,7 +333,7 @@ pub fn show(hwnd: HWND, s: &mut Settings) -> Action {
         // the menu itself ignores a click on a greyed entry: neither must we
         ids.retain(|&id| !greyed(id, has, s.acpi_temp));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-        item(menu, STARTUP, "Start with Windows", crate::install::starts_with_windows());
+        item(menu, STARTUP, "Start with Windows", startup_cached());
         item(menu, TOPMOST, "Always on top", s.topmost);
         item(menu, LOCK_ORDER, "Lock device order", s.lock_order);
         item(menu, CLICK_THROUGH, "Click-through (undo from the tray icon)", s.click_through);
@@ -575,4 +578,37 @@ mod tests {
         assert!(s.anchor == 1 && !s.metrics.contains(&"cpu".to_string()));
         assert_eq!(s.opacity, 60);
     }
+}
+
+/// Whether it starts with Windows, as last read on a worker thread. The first
+/// call answers "no" and starts the read, so a menu never waits on schtasks or reg.
+static STARTUP_STATE: std::sync::Mutex<Option<bool>> = std::sync::Mutex::new(None);
+
+/// Carries out the last choice, then keeps what Windows really has: without
+/// admin rights the logon task stays.
+fn apply_startup() {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let state = || STARTUP_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(on) = *state() else { return };
+    crate::install::set_start_with_windows(on);
+    let now = crate::install::starts_with_windows();
+    let mut kept = state();
+    // clicked again meanwhile: that click's own thread follows
+    if *kept == Some(on) {
+        *kept = Some(now);
+    }
+}
+
+pub fn startup_cached() -> bool {
+    let known = *STARTUP_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(on) = known {
+        return on;
+    }
+    std::thread::spawn(|| {
+        let on = crate::install::starts_with_windows();
+        let mut state = STARTUP_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        state.get_or_insert(on);
+    });
+    false
 }

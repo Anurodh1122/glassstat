@@ -83,9 +83,22 @@ pub fn elevated() -> bool {
     unsafe { IsUserAnAdmin() }.as_bool()
 }
 
-/// Starts a copy that takes over, with the same rights.
+/// Starts a copy that takes over, with the same rights. It tries the glass
+/// again, also after a fall back to the plain strip.
 pub fn restart() -> bool {
-    replacement().is_ok_and(|mut c| c.spawn().is_ok())
+    let _ = std::fs::remove_file(pane::marker());
+    replacement().is_ok_and(|mut c| c.env_remove("GLASSSTAT_PLAIN").spawn().is_ok())
+}
+
+/// The single-instance mutex of this copy.
+static SINGLE: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+/// Lets another copy start although this process may not end.
+pub fn release_single() {
+    let mutex = SINGLE.swap(0, std::sync::atomic::Ordering::SeqCst);
+    if mutex != 0 {
+        let _ = unsafe { CloseHandle(HANDLE(mutex as *mut _)) };
+    }
 }
 
 /// `restart`, with a variable set for the new copy.
@@ -142,6 +155,8 @@ fn report(path: &str) {
 }
 
 fn main() {
+    // the release build aborts on a panic: leave the reason in the log first
+    std::panic::set_hook(Box::new(|info| log::write(&format!("panic: {info}"))));
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).is_some_and(|a| a == "--version") {
         println!("GlassStat {}", env!("CARGO_PKG_VERSION"));
@@ -156,6 +171,7 @@ fn main() {
         Some("--install") => return install::install(),
         Some("--uninstall") => return install::uninstall(),
         None if install::hand_over_to_task() => return,
+        None if install::offer() => return,
         _ => {}
     }
     let shot = match &args[..] {
@@ -184,6 +200,9 @@ fn main() {
             }
             return;
         }
+        if let Ok(m) = mutex {
+            SINGLE.store(m.0 as isize, std::sync::atomic::Ordering::SeqCst);
+        }
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         log::watch();
         menu::dark_menus();
@@ -191,7 +210,9 @@ fn main() {
         // Only the drawing GPU's Vulkan driver is loaded, and no add-on layers.
         // Set before any thread exists.
         let (sx, sy) = graphics::spot(settings.x, settings.y, settings.saved.as_ref(), &placement::monitors());
-        let driver = graphics::driver_at(settings.graphics, sx, sy);
+        // asks every graphics driver: a stuck one must not stop the start here
+        let choice = settings.graphics;
+        let driver = sensors::bounded(std::time::Duration::from_secs(5), move || graphics::driver_at(choice, sx, sy)).flatten();
         match driver {
             Some(only) => std::env::set_var("VK_LOADER_DRIVERS_SELECT", only),
             None => std::env::remove_var("VK_LOADER_DRIVERS_SELECT"),
@@ -221,6 +242,21 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stuck_copy_gives_up_its_name() {
+        let name = HSTRING::from(format!("glassstat-test-{}", std::process::id()));
+        let taken = || unsafe {
+            let m = CreateMutexW(None, true, &name).unwrap();
+            (m, GetLastError() == ERROR_ALREADY_EXISTS)
+        };
+        let (first, _) = taken();
+        SINGLE.store(first.0 as isize, std::sync::atomic::Ordering::SeqCst);
+        release_single();
+        let (second, exists) = taken();
+        assert!(!exists);
+        let _ = unsafe { CloseHandle(second) };
+    }
 
     #[test]
     fn the_glass_window_keeps_its_styles() {

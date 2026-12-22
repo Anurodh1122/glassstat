@@ -7,10 +7,25 @@ use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_
 use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
 use windows::core::{HSTRING, s, w};
 
-/// The temperature register read here is AMD's.
+/// The temperature register read here is AMD's, family 17h (Zen) or later,
+/// on real hardware: nothing is sent to a driver for any other CPU.
 pub fn amd_cpu() -> bool {
-    let v = std::arch::x86_64::__cpuid(0);
-    [v.ebx, v.edx, v.ecx].map(u32::to_le_bytes).concat() == b"AuthenticAMD"
+    supported()
+}
+
+pub fn supported() -> bool {
+    use std::arch::x86_64::__cpuid;
+    let v = __cpuid(0);
+    let vendor: Vec<u8> = [v.ebx, v.edx, v.ecx].map(u32::to_le_bytes).concat();
+    let one = __cpuid(1);
+    cpu_ok(&vendor, one.eax, one.ecx & (1 << 31) != 0)
+}
+
+/// `leaf1_eax` is CPUID 1's signature, `hypervisor` its bit 31 of ECX.
+pub fn cpu_ok(vendor: &[u8], leaf1_eax: u32, hypervisor: bool) -> bool {
+    let base = (leaf1_eax >> 8) & 0xF;
+    let family = if base == 0xF { base + ((leaf1_eax >> 20) & 0xFF) } else { base };
+    vendor == b"AuthenticAMD" && family >= 0x17 && !hypervisor
 }
 
 /// Signed module from PawnIO.Modules; it only allows listed registers.
@@ -49,6 +64,9 @@ pub fn decode(raw: u32) -> Option<f64> {
 impl CpuTemp {
     /// None without PawnIO, without rights, or on an unsupported CPU.
     pub fn open() -> Option<Self> {
+        if !supported() {
+            return None;
+        }
         // the installed library only, by full path
         let dll = std::env::var_os("ProgramFiles")
             .map(|p| std::path::PathBuf::from(p).join(r"PawnIO\PawnIOLib.dll"))?;
@@ -97,6 +115,17 @@ impl CpuTemp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_amd_zen_on_real_hardware_gets_the_driver() {
+        let amd = b"AuthenticAMD";
+        let zen2 = 0x0087_0F10; // family 0xF + ext 0x8 = 0x17
+        assert!(cpu_ok(amd, zen2, false));
+        assert!(!cpu_ok(amd, zen2, true), "virtual machine");
+        assert!(!cpu_ok(b"GenuineIntel", zen2, false), "Intel");
+        assert!(!cpu_ok(amd, 0x0060_0F20, false), "family 15h");
+        assert!(!cpu_ok(amd, 0x0000_0670, false), "family 6");
+    }
 
     #[test]
     fn register_decodes_in_both_ranges() {
