@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.2
+- A setup program (`glassstat-setup-0.6.2.exe`, Inno Setup) replaces the exe's own installer. A 0.6.1 install is upgraded.
+- The plain `glassstat.exe` only runs: it no longer asks to install, and `--install` / `--uninstall` are removed.
+- Setup and uninstall ask a running copy to quit; only one that does not answer in 15 seconds is forced.
+- Uninstall keeps the settings unless "Yes" is chosen (No is preselected).
+
 ## 0.6.1 (2026-12-22)
 - Sensors: every device and driver read (counters, ASUS fans, NVML, drive temperature, battery, CPU
   temperature, fps trace) runs on a worker with a time limit; a stuck one only hides its reading, never freezes

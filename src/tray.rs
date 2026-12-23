@@ -20,6 +20,8 @@ use crate::menu::{self, Action};
 use crate::strip::Settings;
 
 const CALLBACK: u32 = WM_APP + 1;
+/// Posted by the setup program: quit as from the menu.
+pub const QUIT: u32 = WM_APP + 2;
 
 static PICKED: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
 /// What the menu here was closed with, for the strip to take.
@@ -127,6 +129,11 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 && let Some(report) = PICKED.get()
             {
                 *CHOICE.lock().unwrap_or_else(|e| e.into_inner()) = Some((action, settings));
+                report();
+            }
+        } else if msg == QUIT {
+            *CHOICE.lock().unwrap_or_else(|e| e.into_inner()) = Some((Action::Exit, crate::load()));
+            if let Some(report) = PICKED.get() {
                 report();
             }
         } else if msg == WM_HOTKEY {
@@ -247,6 +254,12 @@ mod tests {
         for bad in ["none", "", "R", "Alt+", "Alt+F13", "Alt+R+T"] {
             assert_eq!(parse_hotkey(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn the_setup_can_ask_it_to_quit() {
+        unsafe { procedure(HWND::default(), QUIT, WPARAM(0), LPARAM(0)) };
+        assert_eq!(take().map(|(action, _)| action), Some(Action::Exit));
     }
 
     #[test]

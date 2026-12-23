@@ -33,11 +33,14 @@ Works on Windows 11. Some readings depend on your hardware:
 Tested on one ASUS laptop with an AMD processor and NVIDIA graphics. Reports from other PCs are welcome.
 
 ## Install
-1. Download `glassstat.exe` from Releases.
-2. Double-click it and choose **Install** (one approval prompt). It starts with Windows. "Run once" runs it without installing; `glassstat.exe --install` does the same as Install.
+Download `glassstat-setup-<version>.exe` from [Releases](https://github.com/Anurodh1122/glassstat/releases) and run it.
+It asks for administrator approval once, installs to Program Files and starts with Windows. Running it over an older
+install upgrades it.
 
-The exe is not code-signed, so Windows SmartScreen will warn: "More info", then "Run anyway".
-Uninstall from "Installed apps", or with `glassstat.exe --uninstall`.
+The plain `glassstat.exe` on the same page runs without installing.
+
+Neither file is code-signed, so Windows SmartScreen will warn: "More info", then "Run anyway".
+Uninstall from "Installed apps"; it asks whether to delete your settings too.
 
 ## Use
 - Position presets: top left, top, top right, bottom left, bottom, bottom right, or locked where you put it.
@@ -56,6 +59,11 @@ network; battery; up time. CPU temperature and FPS need administrator rights, an
     cargo build --release
     cargo test --release
     python -I tests/settings_check.py
+
+The setup program needs [Inno Setup](https://jrsoftware.org/isinfo.php) 6.3 or newer and PowerShell 7:
+
+    pwsh installer/notices.ps1
+    iscc /DAppVersion=0.6.2 installer/glassstat.iss
 
 The tests need a real graphics card and desktop.
 

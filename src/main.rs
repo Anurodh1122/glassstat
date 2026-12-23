@@ -168,10 +168,11 @@ fn main() {
         return report(path);
     }
     match args.get(1).map(String::as_str) {
-        Some("--install") => return install::install(),
-        Some("--uninstall") => return install::uninstall(),
+        Some("--setup-done") => {
+            std::process::exit(i32::from(!install::setup_done(args.get(2).map(String::as_str))))
+        }
+        Some("--setup-remove") => return install::setup_remove(),
         None if install::hand_over_to_task() => return,
-        None if install::offer() => return,
         _ => {}
     }
     let shot = match &args[..] {

@@ -15,11 +15,26 @@ jobs:
       # tests that need no graphics card (the glass:: tests and tests/*.py need a real GPU and desktop: run locally)
       - run: "cargo test --release --locked -- --skip glass::"
       - run: cargo build --release --locked
-      - name: checksum
+      - name: installer
         shell: pwsh
         run: |
-          $h = (Get-FileHash target/release/glassstat.exe -Algorithm SHA256).Hash.ToLower()
-          "$h *glassstat.exe" | Set-Content -Encoding ascii target/release/glassstat.exe.sha256
-      - run: gh release create "$env:GITHUB_REF_NAME" target/release/glassstat.exe target/release/glassstat.exe.sha256 --generate-notes
+          $v = [regex]::Match((Get-Content -Raw Cargo.toml), '(?m)^version = "([^"]+)"').Groups[1].Value
+          if ("v$v" -ne $env:GITHUB_REF_NAME) { throw "tag $env:GITHUB_REF_NAME, Cargo.toml $v" }
+          ./installer/notices.ps1
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw 'Inno Setup install failed' }
+          }
+          & $iscc "/DAppVersion=$v" installer/glassstat.iss
+          if ($LASTEXITCODE -ne 0) { throw 'ISCC failed' }
+      - name: checksums and release
+        shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+        run: |
+          $files = @('target/release/glassstat.exe') + (Get-ChildItem installer/out/glassstat-setup-*.exe).FullName
+          $sums = foreach ($f in $files) { "$((Get-FileHash $f -Algorithm SHA256).Hash.ToLower()) *$(Split-Path $f -Leaf)" }
+          $sums | Set-Content -Encoding ascii SHA256SUMS
+          gh release create $env:GITHUB_REF_NAME $files installer/out/THIRD_PARTY_NOTICES.txt SHA256SUMS --verify-tag --generate-notes
+          if ($LASTEXITCODE -ne 0) { throw 'release failed' }

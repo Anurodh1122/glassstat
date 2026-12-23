@@ -4,3 +4,4 @@ docs/compare/
 *.log
 *.ini
 *.bmp
+installer/out/

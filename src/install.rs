@@ -1,14 +1,12 @@
-//! `--install` and `--uninstall`: the program copies itself to Program Files,
-//! where ordinary programs cannot replace it, and a logon task starts it there
-//! with full rights, so Windows asks for approval only once.
+//! What the setup program (`installer/glassstat.iss`) leaves to the app: it
+//! puts the exe in Program Files, where ordinary programs cannot replace it,
+//! and `--setup-done` makes the logon task that starts it there with full
+//! rights, so Windows asks for approval only once.
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{HSTRING, w};
 
 const NAME: &str = "GlassStat";
 /// What it was called up to 0.5: an install of it is replaced.
@@ -163,68 +161,6 @@ pub fn hand_over_to_task() -> bool {
     installed() && !crate::elevated() && ok("schtasks.exe", &["/run", "/tn", NAME])
 }
 
-fn say(text: &str, style: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
-    unsafe { MessageBoxW(None, &HSTRING::from(text), w!("GlassStat"), style | MB_TOPMOST) }
-}
-
-/// Runs this again with admin rights, which Windows asks about. False if it was refused.
-fn elevate(flag: &str) -> bool {
-    let Ok(exe) = std::env::current_exe() else { return false };
-    let result = unsafe {
-        ShellExecuteW(None, w!("runas"), &HSTRING::from(exe.as_os_str()), &HSTRING::from(flag), None, SW_SHOWNORMAL)
-    };
-    result.0 as usize > 32
-}
-
-fn elevate_or_say(flag: &str) {
-    if !elevate(flag) {
-        say("Administrator approval was not given, so nothing was changed.", MB_ICONWARNING);
-    }
-}
-
-/// Whether to offer the install on a start with no arguments: only a copy that
-/// is not installed, has no settings beside it, was not started by a startup
-/// entry or test, and is not installed elsewhere.
-pub fn should_offer(args: usize, in_installed_folder: bool, test_env: bool, ini_beside: bool, run_key: bool) -> bool {
-    args == 1 && !in_installed_folder && !test_env && !ini_beside && !run_key
-}
-
-/// The choice on first start of a downloaded copy. True if it handled the start (installed or cancelled).
-pub fn offer() -> bool {
-    let exe = std::env::current_exe().unwrap_or_default();
-    let test = std::env::vars_os().any(|(k, _)| k.to_string_lossy().starts_with("GLASSSTAT_"));
-    if !should_offer(
-        1,
-        installed(),
-        test,
-        exe.with_extension("ini").exists(),
-        !test && ok("reg.exe", &["query", RUN, "/v", NAME]),
-    ) {
-        return false;
-    }
-    let answer = say(
-        "Install GlassStat?\n\nYes: install it (starts with Windows, asks for administrator approval once).\nNo: run it once without installing.\nCancel: do nothing.",
-        MB_YESNOCANCEL | MB_ICONQUESTION | MB_SETFOREGROUND,
-    );
-    if answer == IDYES {
-        install();
-        true
-    } else {
-        answer != IDNO
-    }
-}
-
-fn stop_other_copies() {
-    ok("schtasks.exe", &["/end", "/tn", NAME]);
-    let own = format!("PID ne {}", std::process::id());
-    // also "glassstat (1).exe", as browsers name a second download
-    ok("taskkill.exe", &["/f", "/fi", "IMAGENAME eq glassstat*", "/fi", &own]);
-    ok("taskkill.exe", &["/f", "/im", "win-stats.exe", "/fi", &own]);
-    // a killed copy cannot end its trace session, and a leftover one blocks the next start
-    crate::fps::stop();
-    std::thread::sleep(std::time::Duration::from_millis(500));
-}
-
 /// Where an install takes its settings from, the first that exists: the
 /// install under the old name, else the file beside the program being run.
 fn settings_source(from: &Path, app_data: &Path, exists: impl Fn(&Path) -> bool) -> Option<PathBuf> {
@@ -241,107 +177,40 @@ fn remove_old() {
     let _ = std::fs::remove_dir_all(var("ProgramFiles").join(OLD));
 }
 
-/// A copy over an exe that is still exiting fails for a moment: try again.
-fn copy_retrying(from: &Path, to: &Path) -> bool {
-    retry(10, Duration::from_millis(300), || std::fs::copy(from, to).is_ok())
-}
-
-fn retry(times: u32, wait: Duration, mut attempt: impl FnMut() -> bool) -> bool {
-    for i in 0..times {
-        if attempt() {
-            return true;
-        }
-        if i + 1 < times {
-            std::thread::sleep(wait);
-        }
+/// `--setup-done <folder the setup was run from>`: run by the setup, as
+/// administrator, once the files are in place. False if the task was not made.
+pub fn setup_done(run_from: Option<&str>) -> bool {
+    if !crate::elevated() || !installed() {
+        return false;
     }
-    false
-}
-
-pub fn install() {
-    if !crate::elevated() {
-        return elevate_or_say("--install");
-    }
-    let Ok(from) = std::env::current_exe() else { return };
-    let to = folder().join("glassstat.exe");
-    stop_other_copies();
-    let copied = std::fs::create_dir_all(folder()).is_ok() && (same_path(&from, &to) || copy_retrying(&from, &to));
-    if !copied {
-        say("Could not copy the program to Program Files.", MB_ICONERROR);
-        return;
-    }
+    let Ok(exe) = std::env::current_exe() else { return false };
+    // a copy that was force-closed cannot end its trace session
+    crate::fps::stop();
     // the settings come along, once: a later install keeps the newer ones
-    let settings = settings_for(&to, &var("ProgramFiles"), &var("APPDATA"));
+    let settings = settings_for(&exe, &var("ProgramFiles"), &var("APPDATA"));
     if let Some(dir) = settings.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
+    let portable = run_from.map(|d| Path::new(d).join("glassstat.exe")).unwrap_or_else(|| exe.clone());
     if !settings.exists()
-        && let Some(source) = settings_source(&from, &var("APPDATA"), |p| p.exists())
+        && let Some(source) = settings_source(&portable, &var("APPDATA"), |p| p.exists())
     {
         let _ = std::fs::copy(source, &settings);
     }
     remove_old();
+    // the "Installed apps" entry of 0.6.1 and earlier: the setup has its own
+    ok("reg.exe", &["delete", APPS, "/f"]);
     // a portable copy may have put itself in the startup list: it would start that copy
     ok("reg.exe", &["delete", RUN, "/v", NAME, "/f"]);
-    let quoted = |p: &Path| p.to_string_lossy().replace('\'', "''");
-    let link = format!(
-        "$s = (New-Object -ComObject WScript.Shell).CreateShortcut('{}'); $s.TargetPath = '{}'; $s.Save()",
-        quoted(&shortcut()),
-        quoted(&to)
-    );
-    ok(r"WindowsPowerShell\v1.0\powershell.exe", &["-NoProfile", "-NonInteractive", "-Command", &link]);
-    let exe = to.to_string_lossy().into_owned();
-    let remove = format!("\"{exe}\" --uninstall");
-    for (name, value) in [
-        ("DisplayName", NAME),
-        ("DisplayVersion", env!("CARGO_PKG_VERSION")),
-        ("DisplayIcon", exe.as_str()),
-        ("InstallLocation", &folder().to_string_lossy()),
-        ("UninstallString", remove.as_str()),
-    ] {
-        ok("reg.exe", &["add", APPS, "/v", name, "/d", value, "/f"]);
-    }
-    let task = create_task(&to);
+    let task = create_task(&exe);
     std::thread::sleep(Duration::from_millis(500));
-    let started = task && ok("schtasks.exe", &["/run", "/tn", NAME]);
-    say(
-        if started {
-            "Installed. It now starts with Windows; Alt+S shows and hides it."
-        } else {
-            "Installed, but the startup task could not be created. Start GlassStat from the Start menu."
-        },
-        MB_ICONINFORMATION,
-    );
+    task && ok("schtasks.exe", &["/run", "/tn", NAME])
 }
 
-pub fn uninstall() {
-    if !crate::elevated() {
-        return elevate_or_say("--uninstall");
-    }
-    let answer = say("Remove GlassStat. Also delete its settings?", MB_YESNOCANCEL | MB_ICONQUESTION);
-    if answer != IDYES && answer != IDNO {
-        return;
-    }
-    stop_other_copies();
+/// `--setup-remove`: run by the uninstaller before the files go.
+pub fn setup_remove() {
     set_start_with_windows(false);
-    ok("reg.exe", &["delete", APPS, "/f"]);
-    let _ = std::fs::remove_file(shortcut());
-    if answer == IDYES {
-        let _ = std::fs::remove_dir_all(var("APPDATA").join(NAME));
-    }
-    say("GlassStat is removed.", MB_ICONINFORMATION);
-    // a running program cannot delete itself: a command does, a moment later
-    if !installed() {
-        let _ = std::fs::remove_dir_all(folder());
-    } else {
-        let line = format!("/c ping -n 3 127.0.0.1 >nul & rmdir /s /q \"{}\"", folder().display());
-        let system = var("SystemRoot").join("System32");
-        let _ = Command::new(system.join("cmd.exe"))
-            .raw_arg(line)
-            .current_dir(&system)
-            .creation_flags(NO_WINDOW)
-            .spawn();
-    }
+    crate::fps::stop();
 }
 
 #[cfg(test)]
@@ -385,25 +254,24 @@ mod tests {
     }
 
     #[test]
-    fn the_install_is_offered_only_to_a_plain_downloaded_copy() {
-        assert!(should_offer(1, false, false, false, false));
-        assert!(!should_offer(2, false, false, false, false));
-        assert!(!should_offer(1, true, false, false, false));
-        assert!(!should_offer(1, false, true, false, false));
-        assert!(!should_offer(1, false, false, true, false));
-        assert!(!should_offer(1, false, false, false, true));
-    }
-
-    #[test]
-    fn a_busy_copy_target_is_retried() {
-        let mut n = 0;
-        assert!(retry(5, Duration::from_millis(1), || { n += 1; n == 3 }));
-        assert!(!retry(2, Duration::from_millis(1), || false));
-    }
-
-    #[test]
     fn the_exe_needs_no_visual_c_runtime() {
         assert!(cfg!(target_feature = "crt-static"), "see .cargo/config.toml");
+    }
+
+    #[test]
+    fn the_setup_knows_the_app() {
+        let iss = include_str!("../installer/glassstat.iss");
+        for line in [
+            format!("#define AppName \"{NAME}\""),
+            "#define MutexName \"Local\\glassstat-single\"".to_string(),
+            "#define WindowClass \"GlassStatTray\"".to_string(),
+            format!("#define WmQuit \"{}\"", crate::tray::QUIT),
+        ] {
+            assert!(iss.contains(&line), "{line}");
+        }
+        for part in ["--setup-done", "--setup-remove", "MB_DEFBUTTON2"] {
+            assert!(iss.contains(part), "{part}");
+        }
     }
 
     #[test]
