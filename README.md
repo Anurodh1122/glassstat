@@ -1,13 +1,26 @@
-# <img src="docs/icon.png" width="40" alt=""> GlassStat
+<div align="center">
 
-A small always-on-top strip of system readings for Windows, drawn as live glass over whatever is behind it.
-Native Rust, Direct3D 11 (Vulkan optional).
+<img src="docs/icon.png" width="112" height="112" alt="GlassStat icon">
+
+# GlassStat
+
+**A small always-on-top strip of system readings for Windows, drawn as live glass over whatever is behind it**
+
+![Windows 11](https://img.shields.io/badge/Windows-11-0078D4)
+![Direct3D 11](https://img.shields.io/badge/Direct3D-11-107C10)
+![Rust](https://img.shields.io/badge/Rust-native-DE6428)
+[![Licence: MIT](https://img.shields.io/badge/licence-MIT-2ea44f)](LICENSE)
+
+[Tested on](#tested-on) · [Install](#install) · [Use](#use) · [Readings](#readings) · [Build](#build-and-test) · [Credits](#credits)
+
+</div>
 
 ![GlassStat in its strip, panel and column shapes, its three styles and the six position presets](docs/glassstat.png)
 
 *Each window is captured separately over a generated desktop and placed on one picture. FPS and CPU temperature need
 administrator rights and are not shown.*
 
+## Tested on
 Works on Windows 11. Some readings depend on your hardware:
 
 | Reading | Needs |
@@ -18,9 +31,6 @@ Works on Windows 11. Some readings depend on your hardware:
 | CPU power | tested on AMD only |
 
 Tested on one ASUS laptop with an AMD processor and NVIDIA graphics. Reports from other PCs are welcome.
-
-## Glass engine
-The glass is drawn by the shaders of [Glasswright](https://github.com/Anurodh1122/glasswright).
 
 ## Install
 1. Download `glassstat.exe` from Releases.
@@ -48,6 +58,12 @@ network; battery; up time. CPU temperature and FPS need administrator rights, an
     python -I tests/settings_check.py
 
 The tests need a real graphics card and desktop.
+
+## Credits
+Created and maintained by [Anurodh1122](https://github.com/Anurodh1122).
+
+- [Glasswright](https://github.com/Anurodh1122/glasswright): the glass shaders.
+- [PawnIO.Modules](https://github.com/namazso/PawnIO.Modules): the CPU temperature module.
 
 ## Licence
 MIT, see [LICENSE](LICENSE). `vendor/pawnio/AMDFamily17.bin` is from
