@@ -187,6 +187,58 @@ fn hung(step: u8, quiet: Duration) -> bool {
     step != 0 && quiet >= Duration::from_secs(10)
 }
 
+/// A picture not drawn for this long is worth a line in the log.
+const LATE: Duration = Duration::from_secs(2);
+
+/// Read only because it was time to look again: Windows reported no change
+/// there, so a difference found now was never reported.
+fn only_due(want: bool, moved: bool, touched: bool, owed: bool) -> bool {
+    !(want || moved || touched || owed)
+}
+
+/// One line about a glass that fell behind the screen, not more than twice a
+/// minute for each cause.
+fn note(last: &Mutex<Option<Instant>>, line: &str) {
+    let mut last = last.lock().unwrap_or_else(|e| e.into_inner());
+    if last.is_none_or(|t| t.elapsed() >= Duration::from_secs(30)) {
+        *last = Some(Instant::now());
+        crate::log::write(line);
+    }
+}
+
+static NOTED_LATE: Mutex<Option<Instant>> = Mutex::new(None);
+static NOTED_UNREPORTED: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Pictures the UI has taken, for `Rates`.
+static DRAWN: AtomicU32 = AtomicU32::new(0);
+const RATE_SPAN: Duration = Duration::from_secs(10);
+
+/// How the glass kept up over one span, to find where video frames are lost.
+#[derive(Default)]
+struct Rates {
+    /// Screen frames that changed something behind the glass.
+    changed: u32,
+    /// Pictures read and handed to the UI.
+    read: u32,
+    slowest: Duration,
+}
+
+impl Rates {
+    /// Only for a moving picture: a still screen says nothing.
+    fn line(&self, drawn: u32, span: Duration) -> Option<String> {
+        let per = |n: u32| f64::from(n) / span.as_secs_f64();
+        (per(self.read) >= 5.0).then(|| {
+            format!(
+                "moving picture behind: {:.0} changes/s, {:.0} read/s, {:.0} drawn/s, slowest read {:.0?}",
+                per(self.changed),
+                per(self.read),
+                per(drawn),
+                self.slowest
+            )
+        })
+    }
+}
+
 static AFRESH: AtomicBool = AtomicBool::new(false);
 
 /// Read the whole screen again, whatever Windows reported as changed.
@@ -340,8 +392,10 @@ impl Compare {
         let _time = crate::log::stage("gpu compare");
         let busy = || windows::core::Error::from(E_FAIL);
         // a first, then b: the UI holds one key at a time, so this cannot deadlock
+        at_step(6);
         let key_a = hold(a).ok_or_else(busy)?;
         let key_b = hold(b).ok_or_else(busy)?;
+        at_step(8);
         unsafe {
             let (mut va, mut vb) = (None, None);
             device.CreateShaderResourceView(&a.mine, None, Some(&mut va))?;
@@ -358,11 +412,15 @@ impl Compare {
             context.CopyResource(&self.staging, &self.flag);
             drop((key_b, key_a));
             // waits here, on the capture thread, without holding the device
+            at_step(11);
             if !self.wait.wait(context, 250) {
                 return Err(windows::core::Error::from(E_FAIL));
             }
             let mut map = D3D11_MAPPED_SUBRESOURCE::default();
-            context.Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
+            at_step(12);
+            // never wait here: it has no time limit, and a driver held it for minutes.
+            // Not ready is "could not tell", which hands the picture over.
+            context.Map(&self.staging, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32, Some(&mut map))?;
             let flag = *map.pData.cast::<u32>();
             context.Unmap(&self.staging, 0);
             Ok(flag != 0)
@@ -619,6 +677,7 @@ impl Desktop {
 
     /// Read a texture of `size` (made by `read_gpu`) back into `out`.
     fn read_texture(&self, from: &ID3D11Texture2D, (w, h): (i32, i32), staging: &mut Option<ID3D11Texture2D>, out: &mut Vec<u8>) -> bool {
+        at_step(9);
         let _time = crate::log::stage("screen read to RAM");
         if staging.is_none() {
             *staging = texture(&self.device, w, h, true);
@@ -658,6 +717,7 @@ impl Desktop {
             None
         };
         if into.is_none() {
+            at_step(5);
             let desc = D3D11_TEXTURE2D_DESC {
                 Width: w as u32,
                 Height: h as u32,
@@ -688,7 +748,9 @@ impl Desktop {
         let Some(pair) = into.as_ref() else { return false };
         let texture = &pair.mine;
         // the UI may be copying it: wait for its key (it is only ever briefly held)
+        at_step(6);
         let Some(_key) = hold(pair) else { return false };
+        at_step(7);
         unsafe {
             if (left, top, right, bottom) != (x, y, x + w, y + h) {
                 // off screen: black, not an older frame (as `read`)
@@ -717,6 +779,8 @@ struct Slot {
     buf: Vec<u8>,
     /// `buf` holds pixels the UI has not taken yet, read at `filled_at`.
     fresh: bool,
+    /// Since when a picture has waited to be taken.
+    since: Option<Instant>,
     filled_at: (i32, i32),
     presented: i64,
     /// Not needed for now (the dock is hidden): the worker skips it.
@@ -858,10 +922,12 @@ fn hand_on_gpu(d: &Desktop, r: &mut Reader, at: (i32, i32), size: (i32, i32), fo
         }
     }
     let theirs = next.theirs.clone()?;
+    at_step(10);
     let mut guard = slots();
     let Some(s) = guard.iter_mut().find(|s| s.id == r.id && s.size == size) else { return Some(false) };
     s.tex = Some(Tex(theirs));
     s.fresh = true;
+    s.since.get_or_insert_with(Instant::now);
     s.filled_at = at;
     s.presented = d.presented;
     drop(guard);
@@ -894,11 +960,34 @@ fn ram_on_gpu(d: &Desktop, r: &mut Reader, at: (i32, i32), size: (i32, i32), for
 /// no picture comes.
 static STEP: AtomicU8 = AtomicU8::new(0);
 static BEAT: Mutex<Option<Instant>> = Mutex::new(None);
-const STEPS: [&str; 5] = ["asleep", "listing screens", "opening the screen", "waiting for a frame", "reading"];
+const STEPS: [&str; 13] = [
+    "asleep",
+    "listing screens",
+    "opening the screen",
+    "waiting for a frame",
+    "reading",
+    "making the shared texture",
+    "waiting for the texture's lock",
+    "copying the screen",
+    "comparing with the last picture",
+    "reading the picture back",
+    "handing the picture over",
+    "waiting for the graphics card to compare",
+    "reading the comparison",
+];
+
+/// A capture step (not sleep) that took this long is logged, restart or not.
+fn slow_step(step: u8, took: Duration) -> bool {
+    step != 0 && took >= LATE
+}
 
 fn at_step(step: u8) {
-    STEP.store(step, Ordering::SeqCst);
-    *BEAT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+    let was = STEP.swap(step, Ordering::SeqCst);
+    let before = BEAT.lock().unwrap_or_else(|e| e.into_inner()).replace(Instant::now());
+    if let Some(took) = before.map(|t| t.elapsed()).filter(|&t| slow_step(was, t)) {
+        let name = STEPS.get(usize::from(was)).unwrap_or(&"?");
+        crate::log::write(&format!("capture was stuck {took:.1?} {name}"));
+    }
 }
 
 pub fn diagnose() -> String {
@@ -915,9 +1004,20 @@ fn worker() {
     let mut desktops: Vec<Option<Desktop>> = Vec::new();
     let mut failed: Vec<Option<Instant>> = Vec::new();
     let mut readers: Vec<Reader> = Vec::new();
-    let mut jobs: Vec<(usize, (i32, i32), (i32, i32), bool, bool)> = Vec::new();
+    let mut jobs: Vec<(usize, (i32, i32), (i32, i32), bool, bool, bool)> = Vec::new();
     let (mut share_seen, mut shared, mut compare): (u64, Option<Shared3d>, Option<Compare>) = (0, None, None);
+    let (mut rates, mut since) = (Rates::default(), Instant::now());
     loop {
+        if since.elapsed() >= RATE_SPAN {
+            // a span with sleep in it would read low
+            if since.elapsed() < RATE_SPAN * 2
+                && let Some(line) = rates.line(DRAWN.swap(0, Ordering::SeqCst), since.elapsed())
+            {
+                crate::log::write(&line);
+            }
+            DRAWN.store(0, Ordering::SeqCst);
+            (rates, since) = (Rates::default(), Instant::now());
+        }
         // nobody captures: sleep, and let the duplication go once that lasts
         // (a drag pauses the strip and takes a whole-screen picture at its
         // start and on each screen it crosses: reopening every output for
@@ -1067,6 +1167,7 @@ fn worker() {
                 }
                 let touched = new[on] && r.seen != d.generation && d.touches(s.at, s.size);
                 r.seen = d.generation;
+                rates.changed += u32::from(touched);
                 let moved = r.done != Some(s.at) || r.staged != s.size;
                 // a window that starts or stops hiding from capture may leave no
                 // change behind it in the list, and the last read may be black
@@ -1090,7 +1191,8 @@ fn worker() {
                     r.forget();
                     r.staged = s.size;
                 }
-                jobs.push((i, s.at, s.size, s.want || moved, s.gpu && d.renderer.is_some()));
+                let quiet = only_due(s.want, moved, touched, r.owed);
+                jobs.push((i, s.at, s.size, s.want || moved, s.gpu && d.renderer.is_some(), quiet));
                 s.want = false;
                 r.owed = false;
             }
@@ -1100,13 +1202,19 @@ fn worker() {
         }
         at_step(4);
         let mut filled = false;
-        for &(i, at, size, forced, on_gpu) in &jobs {
+        for &(i, at, size, forced, on_gpu, quiet) in &jobs {
             let r = &mut readers[i];
             let Some(d) = &desktops[r.display] else { continue };
             r.done = Some(at);
             r.read_at = Instant::now();
+            let began = r.read_at;
             if on_gpu && let Some(handed) = hand_on_gpu(d, r, at, size, forced, &mut compare) {
                 filled |= handed;
+                rates.read += u32::from(handed);
+                rates.slowest = rates.slowest.max(began.elapsed());
+                if handed && quiet {
+                    note(&NOTED_UNREPORTED, "glass behind: the screen changed without Windows saying so");
+                }
                 continue;
             }
             // compared on the GPU first, so a frame that changed nothing here (the
@@ -1143,9 +1251,15 @@ fn worker() {
                 std::mem::swap(&mut s.buf, &mut r.scratch);
                 s.tex = None;
                 s.fresh = true;
+                s.since.get_or_insert_with(Instant::now);
                 s.filled_at = at;
                 s.presented = d.presented;
                 filled = true;
+                rates.read += 1;
+                rates.slowest = rates.slowest.max(began.elapsed());
+                if quiet {
+                    note(&NOTED_UNREPORTED, "glass behind: the screen changed without Windows saying so");
+                }
             }
         }
         if filled {
@@ -1260,6 +1374,7 @@ impl Capture {
                 want: false,
                 buf: Vec::new(),
                 fresh: false,
+                since: None,
                 filled_at: (0, 0),
                 presented: 0,
                 paused: false,
@@ -1329,6 +1444,7 @@ impl Capture {
             s.at = (x, y);
             s.want = true;
             s.fresh = false;
+            s.since = None;
         }
         if force {
             let until = Instant::now() + Duration::from_millis(250);
@@ -1346,16 +1462,21 @@ impl Capture {
             return Got::Nothing;
         }
         s.fresh = false;
+        if let Some(waited) = s.since.take().map(|t| t.elapsed()).filter(|&w| w >= LATE) {
+            note(&NOTED_LATE, &format!("glass behind: a new picture waited {waited:.1?} to be drawn"));
+        }
         self.presented = s.presented;
         if let Some(t) = s.tex.take() {
             // under the lock: the worker writes only a texture not in a slot
             if gpu(&t.0) {
+                DRAWN.fetch_add(1, Ordering::SeqCst);
                 return Got::Gpu;
             }
             s.want = true;
             return Got::Nothing;
         }
         std::mem::swap(&mut s.buf, bgra);
+        DRAWN.fetch_add(1, Ordering::SeqCst);
         Got::Ram
     }
 
@@ -1390,6 +1511,30 @@ impl Drop for Capture {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_slow_capture_step_is_named_but_sleep_is_not() {
+        assert!(super::slow_step(7, super::LATE));
+        assert!(!super::slow_step(0, super::LATE * 100) && !super::slow_step(7, super::LATE / 2));
+    }
+
+    #[test]
+    fn rates_are_logged_only_for_a_moving_picture() {
+        let ms = std::time::Duration::from_millis;
+        let span = super::RATE_SPAN;
+        let video = super::Rates { changed: 300, read: 120, slowest: ms(40) };
+        assert_eq!(video.line(110, span).unwrap(), "moving picture behind: 30 changes/s, 12 read/s, 11 drawn/s, slowest read 40ms");
+        assert!(super::Rates { changed: 20, read: 10, slowest: ms(1) }.line(10, span).is_none());
+    }
+
+    #[test]
+    fn only_a_look_again_read_counts_as_an_unreported_change() {
+        assert!(super::only_due(false, false, false, false));
+        for i in 0..4 {
+            let f = |n| n == i;
+            assert!(!super::only_due(f(0), f(1), f(2), f(3)));
+        }
+    }
+
     #[test]
     fn the_screen_copy_is_refreshed_and_a_hung_thread_is_noticed() {
         use std::time::Duration;

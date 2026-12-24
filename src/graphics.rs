@@ -1,12 +1,8 @@
-//! Which GPU draws the glass, and whether something full screen is in front.
-use windows::Win32::Foundation::{HWND, POINT, RECT};
+//! Which GPU draws the glass.
+use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
-    MonitorFromPoint, MonitorFromWindow,
-};
-use windows::Win32::UI::WindowsAndMessaging::{
-    GWL_STYLE, GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect, WS_CAPTION,
+    HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint, MonitorFromWindow,
 };
 
 pub const NVIDIA: u32 = 0x10DE;
@@ -15,6 +11,16 @@ pub const AMD: u32 = 0x1002;
 /// (name in the settings file, menu label)
 pub const CHOICES: [(&str, &str); 3] = [("auto", "Auto"), ("amd", "AMD"), ("nvidia", "NVIDIA")];
 pub const AUTO: usize = 0;
+
+/// The menu's "Auto" entry, naming what it picks here (`driver`'s answer).
+pub fn auto_label(picked: Option<&str>) -> String {
+    match picked {
+        Some("*amd*") => "Auto (AMD)".into(),
+        Some("*nv*") => "Auto (NVIDIA)".into(),
+        // another make, such as Intel: Windows' own choice draws
+        _ => "Auto (Windows' choice)".into(),
+    }
+}
 
 /// The Vulkan driver to load: the chosen GPU if this machine has it, else the
 /// one that drives the screen, so no frame is copied between two. None (any
@@ -131,47 +137,6 @@ unsafe fn output_of(monitor: HMONITOR) -> Option<windows::Win32::Graphics::Dxgi:
         })
 }
 
-/// Whether a window of this rectangle, style and class fills its screen the way
-/// a game or a full-screen video does.
-fn full_screen(window: [i32; 4], screen: [i32; 4], captioned: bool, class: &str) -> bool {
-    let shell = ["Progman", "WorkerW", "Shell_TrayWnd", "XamlExplorerHostIslandWindow"];
-    !captioned
-        && !shell.contains(&class)
-        && window[0] <= screen[0]
-        && window[1] <= screen[1]
-        && window[2] >= screen[2]
-        && window[3] >= screen[3]
-}
-
-/// Something full screen is in front on the strip's own screen.
-pub fn full_screen_on(strip: HWND) -> bool {
-    unsafe {
-        let front = GetForegroundWindow();
-        if front.is_invalid() || front == strip {
-            return false;
-        }
-        let monitor = MonitorFromWindow(strip, MONITOR_DEFAULTTONEAREST);
-        let mut info = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        let mut r = RECT::default();
-        if !GetMonitorInfoW(monitor, &mut info).as_bool() || GetWindowRect(front, &mut r).is_err() {
-            return false;
-        }
-        let mut class = [0u16; 64];
-        let len = GetClassNameW(front, &mut class).max(0) as usize;
-        let captioned = GetWindowLongW(front, GWL_STYLE) as u32 & WS_CAPTION.0 == WS_CAPTION.0;
-        let s = info.rcMonitor;
-        full_screen(
-            [r.left, r.top, r.right, r.bottom],
-            [s.left, s.top, s.right, s.bottom],
-            captioned,
-            &String::from_utf16_lossy(&class[..len]),
-        )
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -183,6 +148,13 @@ mod tests {
         assert_eq!(driver(AUTO, Some(NVIDIA), &both), Some("*nv*"));
         assert_eq!(driver(1, Some(NVIDIA), &both), Some("*amd*"));
         assert_eq!(driver(2, Some(AMD), &both), Some("*nv*"));
+    }
+
+    #[test]
+    fn auto_says_what_it_picked() {
+        assert_eq!(auto_label(driver(AUTO, Some(AMD), &[AMD, NVIDIA])), "Auto (AMD)");
+        assert_eq!(auto_label(driver(AUTO, Some(NVIDIA), &[AMD, NVIDIA])), "Auto (NVIDIA)");
+        assert_eq!(auto_label(None), "Auto (Windows' choice)");
     }
 
     #[test]
@@ -214,14 +186,5 @@ mod tests {
         assert!(!needs_restart(Some("*nv*"), "*nv*"));
         assert!(needs_restart(Some("*amd*"), "*nv*"));
         assert!(needs_restart(Some("*amd*"), ""));
-    }
-
-    #[test]
-    fn games_are_full_screen_but_the_desktop_and_maximised_windows_are_not() {
-        let screen = [0, 0, 1920, 1080];
-        assert!(full_screen(screen, screen, false, "UnrealWindow"));
-        assert!(!full_screen(screen, screen, false, "Progman"));
-        assert!(!full_screen([-8, -8, 1928, 1088], screen, true, "Notepad"));
-        assert!(!full_screen([0, 0, 1920, 1040], screen, false, "Chrome_WidgetWin_1"));
     }
 }

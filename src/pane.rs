@@ -13,7 +13,7 @@ use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VIRTUAL_KEY, VK_LBUTTON, VK_RBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetSystemMetrics, SM_CXDRAG, SM_CYDRAG, SM_SWAPBUTTON, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
-    SetWindowPos, FindWindowW, HWND_TOPMOST, IsWindowVisible, SWP_NOMOVE,
+    SetWindowPos, FindWindowW, GetClassNameW, GetForegroundWindow, HWND_TOPMOST, IsWindowVisible, SWP_NOMOVE,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
@@ -200,8 +200,6 @@ struct Pane {
     quiet: u32,
     /// The screen of the frozen picture: corner and size.
     frozen_on: Option<[i32; 4]>,
-    /// Something full screen is in front: the screen is not being copied.
-    still: bool,
     scale: f32,
     /// What the last full redraw used, so a move or new pixels need no layout.
     drawn: Option<Drawn>,
@@ -392,7 +390,6 @@ impl App {
             missed: 0,
             quiet: 0,
             frozen_on: None,
-            still: false,
             scale,
             drawn: None,
         })
@@ -453,27 +450,15 @@ impl App {
         }
         // a snip makes the strip visible: reading now would show it inside itself
         let snipping = snip::active() && p.drawn.is_some();
-        // behind a game or a full-screen video, do not copy the screen at all
-        let still = still_now(snipping, p.still, || {
-            self.shot.is_none()
-                && self.settings.graphics == graphics::AUTO
-                && live::hwnd(&p.window).is_some_and(graphics::full_screen_on)
-        });
         if !snipping && !self.dragging && p.capture.as_ref().is_some_and(live::Capture::retry_due) {
             p.capture = None;
         }
-        let stilled = still != p.still;
         // a new size or capture needs a new picture: after the snip
-        if snipping && ((p.capture.is_none() && !still) || p.gpu.size() != (w, h)) {
+        if snipping && (p.capture.is_none() || p.gpu.size() != (w, h)) {
             p.snipped = true;
             return;
         }
-        if stilled {
-            log::write(&format!("full screen in front: {still}"));
-            (p.still, p.capture) = (still, None);
-            p.frame.clear();
-        }
-        if (p.capture.is_none() && !still) || p.gpu.size() != (w, h) || stilled {
+        if p.capture.is_none() || p.gpu.size() != (w, h) {
             let _ = p.window.request_inner_size(PhysicalSize::new(w, h));
             p.gpu.resize(w, h);
             // as the dock clips: barely larger than the glass, on its own curve
@@ -485,12 +470,7 @@ impl App {
             live::clip(&p.window, Some((outline, round as i32 + 1)));
             // kept over a change of size: it holds the whole display
             p.frame.clear();
-            if still {
-                let m = 2 * MARGIN as u32;
-                p.gpu.backdrop(&[24, 22, 20, 255].repeat(((w + m) * (h + m)) as usize));
-            } else {
-                p.capture = live::Capture::new_on(w as i32 + 2 * MARGIN, h as i32 + 2 * MARGIN, p.gpu.takes_textures());
-            }
+            p.capture = live::Capture::new_on(w as i32 + 2 * MARGIN, h as i32 + 2 * MARGIN, p.gpu.takes_textures());
             text_due = true;
         }
         let inset = (INSET * scale).round() as i32;
@@ -571,7 +551,7 @@ impl App {
             return;
         }
         let light = self.pane.as_ref().is_some_and(|p| {
-            !self.dragging && !p.still && !p.gpu.frozen() && p.capture.is_some() && !p.frame.is_empty()
+            !self.dragging && !p.gpu.frozen() && p.capture.is_some() && !p.frame.is_empty()
         });
         let _busy = Busy::start();
         let (true, Some(p)) = (light, &mut self.pane) else { return self.redraw(false, false) };
@@ -735,7 +715,8 @@ impl App {
     fn stay_on_top(&self) {
         let Some(hwnd) = self.pane.as_ref().and_then(|p| live::hwnd(&p.window)) else { return };
         let menu = unsafe { FindWindowW(w!("#32768"), None).is_ok_and(|m| IsWindowVisible(m).as_bool()) };
-        if self.settings.on && raises(self.settings.topmost, self.dragging, menu) {
+        let in_the_way = menu || snip::active() || passing_window(&front_class());
+        if self.settings.on && raises(self.settings.topmost, self.dragging, in_the_way) {
             let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
             let _ = unsafe { SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags) };
         }
@@ -1021,17 +1002,10 @@ impl ApplicationHandler<Wake> for App {
     }
 }
 
-/// Whether something full screen is in front. Not asked during a snip: its own
-/// overlay is full screen, and the picture taken afresh when that goes would
-/// show the strip inside itself, which captures can see then.
-fn still_now(snipping: bool, was: bool, full_screen: impl FnOnce() -> bool) -> bool {
-    if snipping { was } else { full_screen() }
-}
-
 /// While dragged the glass shows one picture of the screen it is over, as the
 /// dock does; taken again only when it crosses to another screen.
 fn freeze_on(p: &mut Pane, m: [i32; 4]) {
-    if p.still || snip::active() || (p.gpu.frozen() && p.frozen_on == Some(m)) {
+    if snip::active() || (p.gpu.frozen() && p.frozen_on == Some(m)) {
         return;
     }
     let mut all = Vec::new();
@@ -1127,8 +1101,28 @@ fn desktop_reachable() -> bool {
     }
 }
 
-fn raises(topmost: bool, dragging: bool, menu_open: bool) -> bool {
-    topmost && !dragging && !menu_open
+fn raises(topmost: bool, dragging: bool, in_the_way: bool) -> bool {
+    topmost && !dragging && !in_the_way
+}
+
+/// Windows' own popups, gone as soon as they are left: the tray's hidden icons,
+/// Start, search, notifications, quick settings, Alt+Tab, a screen clipping.
+/// The strip must not push itself over them.
+fn passing_window(class: &str) -> bool {
+    [
+        "TopLevelWindowForOverflowXamlIsland",
+        "NotifyIconOverflowWindow",
+        "Windows.UI.Core.CoreWindow",
+        "ControlCenterWindow",
+        "XamlExplorerHostIslandWindow",
+    ]
+    .contains(&class)
+}
+
+fn front_class() -> String {
+    let mut class = [0u16; 64];
+    let len = unsafe { GetClassNameW(GetForegroundWindow(), &mut class) }.max(0) as usize;
+    String::from_utf16_lossy(&class[..len])
 }
 
 /// The physical button that acts as the left one (swapped for left-handers).
@@ -1299,13 +1293,6 @@ mod tests {
     }
 
     #[test]
-    fn a_snips_own_overlay_is_not_a_full_screen_program() {
-        assert!(!still_now(true, false, || true));
-        assert!(still_now(true, true, || false));
-        assert!(still_now(false, false, || true) && !still_now(false, true, || false));
-    }
-
-    #[test]
     fn sleep_does_not_count_as_a_hang() {
         let night = Duration::from_secs(8 * 3600);
         assert!(!hung(true, 1000 + awake_step(night), 1000 + 1));
@@ -1336,6 +1323,14 @@ mod tests {
     fn the_strip_is_raised_only_when_asked_and_not_over_a_menu() {
         assert!(super::raises(true, false, false));
         assert!(!super::raises(false, false, false) && !super::raises(true, true, false) && !super::raises(true, false, true));
+    }
+
+    #[test]
+    fn the_strip_stays_off_windows_own_popups() {
+        assert!(super::passing_window("TopLevelWindowForOverflowXamlIsland"));
+        assert!(super::passing_window("Windows.UI.Core.CoreWindow"));
+        // the taskbar and ordinary programs may not keep it underneath
+        assert!(!super::passing_window("Shell_TrayWnd") && !super::passing_window("Chrome_WidgetWin_1"));
     }
 
     #[test]

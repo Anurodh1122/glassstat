@@ -357,8 +357,11 @@ pub fn show(hwnd: HWND, s: &mut Settings) -> Action {
         if s.glass
             && let Ok(gpus) = CreatePopupMenu()
         {
+            let (x, y) = graphics::spot(s.x, s.y, s.saved.as_ref(), &crate::placement::monitors());
+            let auto = graphics::auto_label(graphics::driver_at(graphics::AUTO, x, y));
             for (i, (_, label)) in graphics::CHOICES.iter().enumerate() {
                 ids.push(GRAPHICS + i);
+                let label = if i == graphics::AUTO { auto.as_str() } else { label };
                 item(gpus, GRAPHICS + i, label, ticked(s, GRAPHICS + i));
             }
             let _ = AppendMenuW(gpus, MF_SEPARATOR, 0, None);

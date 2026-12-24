@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.6.3 (2026-12-24)
+- The glass stays live behind full screen videos and games. It no longer turns into a dark box (which also
+  restarted the strip over and over). This uses the GPU while you play.
+- The picture comparison no longer waits without a time limit for the graphics card.
+- "Always on top" no longer pushes the strip over a screenshot, the tray's hidden icons or Windows' popups.
+- Performance menu: "Auto" names the graphics it picks here.
+- The log names the capture step that froze, and counts how many pictures of a video reach the glass.
+- The log notes when the glass falls behind the screen, to find the cause of a stuck background.
+
 ## 0.6.2
 - A setup program (`glassstat-setup-0.6.2.exe`, Inno Setup) replaces the exe's own installer. A 0.6.1 install is upgraded.
 - The plain `glassstat.exe` only runs: it no longer asks to install, and `--install` / `--uninstall` are removed.
