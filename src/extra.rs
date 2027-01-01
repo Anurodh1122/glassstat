@@ -1,4 +1,5 @@
 //! Disk, network, battery and uptime, all without admin rights.
+use std::collections::HashMap;
 use std::time::Instant;
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
@@ -68,9 +69,20 @@ pub fn hottest_disk() -> Option<f64> {
         .reduce(f64::max)
 }
 
+/// Bytes (received, sent) so far, by adapter LUID.
+type Counters = HashMap<u64, (u64, u64)>;
+
+/// Bytes since `before`, over the adapters present both times: one that has
+/// just come back would otherwise add everything it ever carried.
+fn moved(before: &Counters, now: &Counters) -> (u64, u64) {
+    now.iter()
+        .filter_map(|(id, &(i, o))| before.get(id).map(|&(a, b)| (i.saturating_sub(a), o.saturating_sub(b))))
+        .fold((0, 0), |(x, y), (i, o)| (x + i, y + o))
+}
+
 /// Bytes received and sent so far by physical network adapters that are up
 /// (virtual ones such as VPNs would count the same traffic twice).
-fn net_totals() -> Option<(u64, u64)> {
+fn net_totals() -> Option<Counters> {
     unsafe {
         let mut table: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
         if GetIfTable2(&mut table).0 != 0 {
@@ -80,11 +92,12 @@ fn net_totals() -> Option<(u64, u64)> {
             (*table).Table.as_ptr(),
             (*table).NumEntries as usize,
         );
-        let total = rows
+        let total: Counters = rows
             .iter()
             // bit 0: HardwareInterface; OperStatus 1: up
             .filter(|r| r.InterfaceAndOperStatusFlags._bitfield & 1 != 0 && r.OperStatus.0 == 1)
-            .fold((0, 0), |(i, o), r| (i + r.InOctets, o + r.OutOctets));
+            .map(|r| (r.InterfaceLuid.Value, (r.InOctets, r.OutOctets)))
+            .collect();
         FreeMibTable(table.cast());
         Some(total)
     }
@@ -92,19 +105,18 @@ fn net_totals() -> Option<(u64, u64)> {
 
 #[derive(Default)]
 pub struct Net {
-    last: Option<(Instant, u64, u64)>,
+    last: Option<(Instant, Counters)>,
 }
 
 impl Net {
     /// (received, sent) bytes a second since the last call.
     pub fn rates(&mut self) -> Option<(f64, f64)> {
-        let (i, o) = net_totals()?;
+        let counters = net_totals()?;
         let now = Instant::now();
-        let last = self.last.replace((now, i, o))?;
-        let secs = now.duration_since(last.0).as_secs_f64();
-        (secs > 0.0).then(|| {
-            (i.saturating_sub(last.1) as f64 / secs, o.saturating_sub(last.2) as f64 / secs)
-        })
+        let (then, before) = self.last.replace((now, counters))?;
+        let secs = now.duration_since(then).as_secs_f64();
+        let (i, o) = moved(&before, &self.last.as_ref()?.1);
+        (secs > 0.0).then(|| (i as f64 / secs, o as f64 / secs))
     }
 }
 
@@ -157,6 +169,13 @@ mod tests {
         for bad in ["", "73", "a,1", "101,0", "50,inf"] {
             assert_eq!(fake_battery(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn an_adapter_that_comes_back_is_no_spike() {
+        let before = Counters::from([(1, (100, 10))]);
+        let now = Counters::from([(1, (150, 30)), (2, (9_000_000_000, 5_000_000))]);
+        assert_eq!(moved(&before, &now), (50, 20));
     }
 
     #[test]

@@ -745,6 +745,7 @@ impl App {
             p.capture = None;
         }
         crate::tray::set_shown(self.settings.on);
+        crate::sensors::want(&self.settings);
         if let Some(p) = &self.pane {
             p.window.set_visible(self.settings.on || self.shot.is_some());
         }
@@ -1231,11 +1232,12 @@ pub fn run(
     // sensors on their own thread: a slow counter must not stall a drag
     let proxy = events.create_proxy();
     let (acpi, interval) = (settings.acpi_temp, settings.interval_ms);
+    crate::sensors::want(&settings);
     std::thread::spawn(move || {
         let Some(mut sampler) = Sampler::new(acpi) else { return };
         std::thread::sleep(Duration::from_millis(200));
         // off, the tick goes on (a second launch is heard by it) but reads nothing
-        let mut read = || if crate::tray::shown() { sampler.sample() } else { Readings::default() };
+        let mut read = || if crate::tray::shown() { sampler.fresh() } else { sampler.sample() };
         while proxy.send_event(Wake::Readings(read())).is_ok() {
             std::thread::sleep(Duration::from_millis(u64::from(interval)));
         }
