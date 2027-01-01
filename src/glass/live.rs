@@ -1640,10 +1640,21 @@ mod tests {
             let a: Vec<u8> = (0..w * h * 4).map(|i| (i * 7 % 251) as u8).collect();
             let mut b = a.clone();
             let mut c = Compare::new(&device, &context).unwrap();
-            assert!(!c.differ(&device, &context, &make(&a), &make(&b), (w, h)).unwrap());
+            // "could not tell" is allowed while other tests load the machine:
+            // asked again, the answer itself must be exact
+            let mut answer = |a: &[u8], b: &[u8]| {
+                let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                loop {
+                    match c.differ(&device, &context, &make(a), &make(b), (w, h)) {
+                        Ok(d) => return d,
+                        Err(e) => assert!(std::time::Instant::now() < until, "never answered: {e}"),
+                    }
+                }
+            };
+            assert!(!answer(&a, &b));
             // the last pixel's alpha only: the far corner is covered too
             *b.last_mut().unwrap() ^= 1;
-            assert!(c.differ(&device, &context, &make(&a), &make(&b), (w, h)).unwrap());
+            assert!(answer(&a, &b));
         }
     }
 }

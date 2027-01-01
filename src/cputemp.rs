@@ -2,13 +2,13 @@
 //! Needs administrator rights; without them there is simply no reading.
 use std::ffi::c_void;
 
-use windows::Win32::Foundation::{HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
 use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
 use windows::core::{HSTRING, s, w};
 
 /// The temperature register read here is AMD's, family 17h (Zen) or later,
-/// on real hardware: nothing is sent to a driver for any other CPU.
+/// on real hardware (not in a virtual machine): nothing is sent to a driver for any other CPU.
 pub fn amd_cpu() -> bool {
     supported()
 }
@@ -18,14 +18,26 @@ pub fn supported() -> bool {
     let v = __cpuid(0);
     let vendor: Vec<u8> = [v.ebx, v.edx, v.ecx].map(u32::to_le_bytes).concat();
     let one = __cpuid(1);
-    cpu_ok(&vendor, one.eax, one.ecx & (1 << 31) != 0)
+    let guest = one.ecx & (1 << 31) != 0 && {
+        let hv = __cpuid(0x4000_0000);
+        let name: Vec<u8> = [hv.ebx, hv.ecx, hv.edx].map(u32::to_le_bytes).concat();
+        virtual_machine(&name, hv.eax, || __cpuid(0x4000_0003).ebx)
+    };
+    cpu_ok(&vendor, one.eax, guest)
 }
 
-/// `leaf1_eax` is CPUID 1's signature, `hypervisor` its bit 31 of ECX.
-pub fn cpu_ok(vendor: &[u8], leaf1_eax: u32, hypervisor: bool) -> bool {
+/// With a hypervisor present: Windows itself runs on Hyper-V when Sandbox or
+/// virtualisation security is on, and still has the real CPU. Only that root
+/// partition may manage CPUs (bit 12 of leaf 3's EBX).
+fn virtual_machine(name: &[u8], last_leaf: u32, privileges: impl FnOnce() -> u32) -> bool {
+    !(name == b"Microsoft Hv" && last_leaf >= 0x4000_0003 && privileges() & (1 << 12) != 0)
+}
+
+/// `leaf1_eax` is CPUID 1's signature.
+pub fn cpu_ok(vendor: &[u8], leaf1_eax: u32, guest: bool) -> bool {
     let base = (leaf1_eax >> 8) & 0xF;
     let family = if base == 0xF { base + ((leaf1_eax >> 20) & 0xFF) } else { base };
-    vendor == b"AuthenticAMD" && family >= 0x17 && !hypervisor
+    vendor == b"AuthenticAMD" && family >= 0x17 && !guest
 }
 
 /// Signed module from PawnIO.Modules; it only allows listed registers.
@@ -45,9 +57,12 @@ type Execute = unsafe extern "system" fn(
     *mut usize,
 ) -> i32;
 
+type Close = unsafe extern "system" fn(*mut c_void) -> i32;
+
 pub struct CpuTemp {
     handle: *mut c_void,
     execute: Execute,
+    close: Close,
     /// Shared with other sensor tools so PCI accesses do not interleave.
     pci: HANDLE,
 }
@@ -62,39 +77,47 @@ pub fn decode(raw: u32) -> Option<f64> {
 }
 
 impl CpuTemp {
-    /// None without PawnIO, without rights, or on an unsupported CPU.
-    pub fn open() -> Option<Self> {
-        if !supported() {
-            return None;
-        }
+    /// Fails without PawnIO or without rights; the reason goes to the log.
+    pub fn open() -> Result<Self, String> {
         // the installed library only, by full path
         let dll = std::env::var_os("ProgramFiles")
-            .map(|p| std::path::PathBuf::from(p).join(r"PawnIO\PawnIOLib.dll"))?;
+            .map(|p| std::path::PathBuf::from(p).join(r"PawnIO\PawnIOLib.dll"))
+            .ok_or("no Program Files folder")?;
         unsafe {
             let library = LoadLibraryExW(
                 &HSTRING::from(dll.as_os_str()),
                 None,
                 LOAD_LIBRARY_SEARCH_SYSTEM32,
             )
-            .ok()?;
-            let open: Open = std::mem::transmute(GetProcAddress(library, s!("pawnio_open"))?);
-            let load: Load = std::mem::transmute(GetProcAddress(library, s!("pawnio_load"))?);
+            .map_err(|e| format!("PawnIO library did not load: {e}"))?;
+            let missing = "PawnIO library is missing a function";
+            let open: Open = std::mem::transmute(GetProcAddress(library, s!("pawnio_open")).ok_or(missing)?);
+            let load: Load = std::mem::transmute(GetProcAddress(library, s!("pawnio_load")).ok_or(missing)?);
             let execute: Execute =
-                std::mem::transmute(GetProcAddress(library, s!("pawnio_execute"))?);
-            let mut handle = std::ptr::null_mut();
-            if open(&mut handle) < 0 || load(handle, MODULE.as_ptr(), MODULE.len()) < 0 {
-                return None;
+                std::mem::transmute(GetProcAddress(library, s!("pawnio_execute")).ok_or(missing)?);
+            let close: Close = std::mem::transmute(GetProcAddress(library, s!("pawnio_close")).ok_or(missing)?);
+            let pci = CreateMutexW(None, false, w!(r"Global\Access_PCI"))
+                .map_err(|e| format!("PCI lock not opened: {e}"))?;
+            // from here `drop` closes whatever was opened
+            let sensor = Self { handle: std::ptr::null_mut(), execute, close, pci };
+            let mut sensor = sensor;
+            let status = open(&mut sensor.handle);
+            if status < 0 {
+                return Err(format!("PawnIO did not open: 0x{status:08X}"));
             }
-            let pci = CreateMutexW(None, false, w!(r"Global\Access_PCI")).ok()?;
-            Some(Self { handle, execute, pci })
+            let status = load(sensor.handle, MODULE.as_ptr(), MODULE.len());
+            if status < 0 {
+                return Err(format!("PawnIO module did not load: 0x{status:08X}"));
+            }
+            Ok(sensor)
         }
     }
 
-    pub fn read(&self) -> Option<f64> {
+    pub fn read(&self) -> Result<f64, String> {
         unsafe {
             let wait = WaitForSingleObject(self.pci, 20);
             if wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED {
-                return None;
+                return Err("PCI lock held by another program".into());
             }
             let (mut out, mut got) = (0u64, 0usize);
             let status = (self.execute)(
@@ -107,7 +130,21 @@ impl CpuTemp {
                 &mut got,
             );
             let _ = ReleaseMutex(self.pci);
-            (status >= 0 && got == 1).then_some(out as u32).and_then(decode)
+            if status < 0 || got != 1 {
+                return Err(format!("sensor read failed: 0x{status:08X}"));
+            }
+            decode(out as u32).ok_or_else(|| "sensor value out of range".into())
+        }
+    }
+}
+
+impl Drop for CpuTemp {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.handle.is_null() {
+                (self.close)(self.handle);
+            }
+            let _ = CloseHandle(self.pci);
         }
     }
 }
@@ -125,6 +162,16 @@ mod tests {
         assert!(!cpu_ok(b"GenuineIntel", zen2, false), "Intel");
         assert!(!cpu_ok(amd, 0x0060_0F20, false), "family 15h");
         assert!(!cpu_ok(amd, 0x0000_0670, false), "family 6");
+    }
+
+    #[test]
+    fn windows_on_its_own_hypervisor_is_not_a_virtual_machine() {
+        let hv = b"Microsoft Hv";
+        // values read from a Ryzen 4800H with virtualisation security on
+        assert!(!virtual_machine(hv, 0x4000_000C, || 0x002B_B9FF));
+        assert!(virtual_machine(hv, 0x4000_000C, || 0), "a Hyper-V guest");
+        assert!(virtual_machine(b"VMwareVMware", 0x4000_0010, || u32::MAX));
+        assert!(virtual_machine(hv, 0x4000_0001, || u32::MAX), "no leaf 3");
     }
 
     #[test]

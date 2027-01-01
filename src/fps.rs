@@ -2,7 +2,8 @@
 //! D3D9 report to Windows event tracing. Starting a trace needs administrator
 //! rights (or the Performance Log Users group). Nothing is injected.
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use windows::Win32::System::Diagnostics::Etw::*;
@@ -68,17 +69,20 @@ pub fn stop() {
 
 pub struct Fps {
     since: Instant,
+    /// False once the trace thread has returned: stopped from outside.
+    running: Arc<AtomicBool>,
 }
 
 impl Fps {
-    /// None without the rights to trace.
-    pub fn start() -> Option<Self> {
+    /// Fails without the rights to trace.
+    pub fn start() -> Result<Self, String> {
         stop();
         let mut x = properties();
         let mut session = CONTROLTRACE_HANDLE::default();
         unsafe {
-            if StartTraceW(&mut session, SESSION, &mut x.p).0 != 0 {
-                return None;
+            let status = StartTraceW(&mut session, SESSION, &mut x.p).0;
+            if status != 0 {
+                return Err(format!("the trace did not start: {status}"));
             }
             for provider in [DXGI, D3D9] {
                 let _ = EnableTraceEx2(
@@ -96,6 +100,8 @@ impl Fps {
         // the trace is opened on its own thread; if that fails the session is
         // ended now instead of running until the process dies
         let (told, opened) = std::sync::mpsc::channel();
+        let running = Arc::new(AtomicBool::new(true));
+        let ended = running.clone();
         std::thread::spawn(move || unsafe {
             let mut name: Vec<u16> = "glassstat-fps\0".encode_utf16().collect();
             let mut log = EVENT_TRACE_LOGFILEW {
@@ -113,12 +119,21 @@ impl Fps {
                 let _ = ProcessTrace(&[trace], None, None);
                 let _ = CloseTrace(trace);
             }
+            ended.store(false, Ordering::SeqCst);
         });
         if !opened.recv_timeout(std::time::Duration::from_secs(5)).unwrap_or(false) {
             stop();
-            return None;
+            return Err("the trace did not open".into());
         }
-        Some(Self { since: Instant::now() })
+        Ok(Self { since: Instant::now(), running })
+    }
+
+    /// `rate`, or why there can be none any more.
+    pub fn check(&mut self) -> Result<Option<f64>, String> {
+        if !self.running.load(Ordering::SeqCst) {
+            return Err("the trace was stopped".into());
+        }
+        Ok(self.read())
     }
 
     /// Rate of the foreground window's process since the last call; None when

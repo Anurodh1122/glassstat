@@ -13,6 +13,7 @@ mod menu;
 mod pane;
 mod placement;
 mod plain;
+mod reopen;
 mod sensors;
 mod strip;
 mod tray;

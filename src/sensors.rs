@@ -18,6 +18,7 @@ use windows::Win32::System::SystemInformation::{
 use windows::core::{PCSTR, PCWSTR, s, w};
 
 use crate::cputemp::CpuTemp;
+use crate::reopen::{Backoff, Reopening};
 use crate::extra;
 use crate::fps::Fps;
 
@@ -164,31 +165,51 @@ struct Nvml {
     power: Query,
     temp: Typed,
     clock: Typed,
+    shutdown: unsafe extern "C" fn() -> i32,
+}
+
+impl Drop for Nvml {
+    fn drop(&mut self) {
+        unsafe { (self.shutdown)() };
+    }
 }
 
 impl Nvml {
-    fn load() -> Option<Self> {
+    fn load() -> Result<Self, String> {
         unsafe {
-            let m = LoadLibraryExW(w!("nvml.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
-            let get = |n: PCSTR| GetProcAddress(m, n);
+            let m = LoadLibraryExW(w!("nvml.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)
+                .map_err(|e| format!("nvml.dll did not load: {e}"))?;
+            let get = |n: PCSTR| GetProcAddress(m, n).ok_or("nvml.dll is missing a function");
             let init: unsafe extern "C" fn() -> i32 = std::mem::transmute(get(s!("nvmlInit_v2"))?);
             let by_index: unsafe extern "C" fn(u32, *mut Dev) -> i32 =
                 std::mem::transmute(get(s!("nvmlDeviceGetHandleByIndex_v2"))?);
             let power: Query = std::mem::transmute(get(s!("nvmlDeviceGetPowerUsage"))?);
             let temp: Typed = std::mem::transmute(get(s!("nvmlDeviceGetTemperature"))?);
             let clock: Typed = std::mem::transmute(get(s!("nvmlDeviceGetClockInfo"))?);
-            let mut dev = std::ptr::null_mut();
-            (init() == 0 && by_index(0, &mut dev) == 0).then_some(Self { dev, power, temp, clock })
+            let shutdown: unsafe extern "C" fn() -> i32 = std::mem::transmute(get(s!("nvmlShutdown"))?);
+            let status = init();
+            if status != 0 {
+                return Err(format!("NVML did not start: {status}"));
+            }
+            // from here `drop` shuts it down
+            let mut nvml = Self { dev: std::ptr::null_mut(), power, temp, clock, shutdown };
+            let status = by_index(0, &mut nvml.dev);
+            if status != 0 {
+                return Err(format!("NVML found no card: {status}"));
+            }
+            Ok(nvml)
         }
     }
     fn read(&self, f: impl FnOnce(*mut u32) -> i32) -> Option<f64> {
         let mut v = 0;
         (f(&mut v) == 0).then_some(v as f64)
     }
-    fn sample(&self, r: &mut Readings) {
-        r.gpu_watts = self.read(|v| unsafe { (self.power)(self.dev, v) }).map(|mw| mw / 1000.0);
-        r.gpu_temp = self.read(|v| unsafe { (self.temp)(self.dev, 0, v) });
-        r.gpu_ghz = self.read(|v| unsafe { (self.clock)(self.dev, 0, v) }).map(|m| m / 1000.0);
+    /// Temperature, clock, power.
+    fn sample(&self) -> Result<Triple, String> {
+        let watts = self.read(|v| unsafe { (self.power)(self.dev, v) }).map(|mw| mw / 1000.0);
+        let temp = self.read(|v| unsafe { (self.temp)(self.dev, 0, v) });
+        let ghz = self.read(|v| unsafe { (self.clock)(self.dev, 0, v) }).map(|m| m / 1000.0);
+        temp.or(ghz).or(watts).map(|_| (temp, ghz, watts)).ok_or_else(|| "the card gave no readings".into())
     }
 }
 
@@ -348,6 +369,8 @@ const FIRST: Duration = Duration::from_secs(20);
 
 struct Inner {
     pdh: Pdh,
+    acpi_temp: bool,
+    again: Backoff,
     util: Option<PDH_HCOUNTER>,
     freq: Option<PDH_HCOUNTER>,
     perf: Option<PDH_HCOUNTER>,
@@ -368,61 +391,50 @@ struct Inner {
     fps: Probe<Option<f64>>,
 }
 
-impl Inner {
-    fn new(acpi_temp: bool) -> Option<Self> {
-        let pdh = Pdh::new()?;
-        let cpu = r"\Processor Information(_Total)";
-        let gpu = find_nvidia().map(|(luid, dev, memory)| Gpu {
+/// The NVIDIA card, if there is one and it is switched on.
+fn find_gpu() -> Option<Gpu> {
+    find_nvidia().map(|(luid, dev, memory)| Gpu {
             total: memory,
             luid,
             node: find_devnode(dev),
             nvml: Probe::spawn(STEADY, FIRST, Duration::ZERO, || {
-                let mut nvml = None;
-                let mut tried = false;
-                move || {
-                    if !tried {
-                        tried = true;
-                        nvml = Nvml::load();
-                    }
-                    let mut r = Readings::default();
-                    if let Some(n) = &nvml {
-                        n.sample(&mut r);
-                    }
-                    (r.gpu_temp, r.gpu_ghz, r.gpu_watts)
-                }
+                let mut nvml = Reopening::new("GPU readings", Nvml::load, |n: &mut Nvml| n.sample());
+                move || logged(nvml.read(Instant::now())).unwrap_or_default()
             }),
             worked_at: None,
             read_at: None,
             last: (None, None, None),
-        });
-        let s = Self {
-            util: pdh.add(&format!(r"{cpu}\% Processor Utility")),
-            freq: pdh.add(&format!(r"{cpu}\Processor Frequency")),
-            perf: pdh.add(&format!(r"{cpu}\% Processor Performance")),
-            power: pdh.add(r"\Energy Meter(rapl_package0_pkg)\Power"),
-            temp: acpi_temp
-                .then(|| pdh.add(r"\Thermal Zone Information(\_TZ.THRM)\Temperature"))
-                .flatten(),
-            engines: gpu.as_ref().and_then(|_| pdh.add(r"\GPU Engine(*)\Utilization Percentage")),
-            memory: gpu.as_ref().and_then(|_| pdh.add(r"\GPU Adapter Memory(*)\Dedicated Usage")),
-            gpu,
+        })
+}
+
+impl Inner {
+    fn new(acpi_temp: bool) -> Option<Self> {
+        let pdh = Pdh::new()?;
+        let mut s = Self {
+            acpi_temp,
+            again: Backoff::new(Instant::now()),
+            util: None,
+            freq: None,
+            perf: None,
+            power: None,
+            temp: None,
+            engines: None,
+            memory: None,
+            gpu: None,
             asus: Probe::spawn(STEADY, FIRST, Duration::ZERO, || {
-                let mut asus = None;
-                let mut tried = false;
-                move || {
-                    if !tried {
-                        tried = true;
-                        asus = Asus::open();
-                    }
-                    match &asus {
-                        Some(a) => (a.cpu_fan_rpm(), a.gpu_fan_rpm()),
-                        None => (None, None),
-                    }
-                }
+                let mut asus = Reopening::new(
+                    "fan speed",
+                    || Asus::open().ok_or_else(|| "the ASUS driver did not open".to_string()),
+                    |a: &mut Asus| {
+                        let (cpu, gpu) = (a.cpu_fan_rpm(), a.gpu_fan_rpm());
+                        cpu.or(gpu).map(|_| (cpu, gpu)).ok_or_else(|| "no fan answered".to_string())
+                    },
+                );
+                move || logged(asus.read(Instant::now())).unwrap_or_default()
             }),
-            disk_read: pdh.add(r"\PhysicalDisk(_Total)\Disk Read Bytes/sec"),
-            disk_write: pdh.add(r"\PhysicalDisk(_Total)\Disk Write Bytes/sec"),
-            disk_idle: pdh.add(r"\PhysicalDisk(*)\% Idle Time"),
+            disk_read: None,
+            disk_write: None,
+            disk_idle: None,
             net: extra::Net::default(),
             // drives are asked rarely: temperatures move slowly
             disk_temp: Probe::spawn(STEADY, FIRST, Duration::from_secs(30), || extra::hottest_disk),
@@ -430,35 +442,55 @@ impl Inner {
             buf: Vec::new(),
             // needs administrator rights, an AMD family 17h+ CPU outside a VM
             die: Probe::spawn(STEADY, FIRST, Duration::ZERO, || {
-                let mut die = None;
-                let mut tried = false;
-                move || {
-                    if !tried {
-                        tried = true;
-                        die = crate::cputemp::supported().then(CpuTemp::open).flatten();
-                    }
-                    die.as_ref().and_then(CpuTemp::read)
-                }
+                let mut die = crate::cputemp::supported().then(|| {
+                    Reopening::new("CPU temperature", CpuTemp::open, |d: &mut CpuTemp| d.read())
+                });
+                move || logged(die.as_mut()?.read(Instant::now()))
             }),
             fps: Probe::spawn(STEADY, FIRST, Duration::ZERO, || {
-                let mut fps = None;
-                let mut tried = false;
-                move || {
-                    if !tried {
-                        tried = true;
-                        fps = Fps::start();
-                    }
-                    fps.as_mut().and_then(Fps::read)
-                }
+                let mut fps = Reopening::new("frame rate", Fps::start, Fps::check);
+                move || logged(fps.read(Instant::now())).flatten()
             }),
             pdh,
         };
+        s.look();
         s.pdh.collect(); // rate counters need two samples
         Some(s)
     }
 
+    /// Adds whatever is not there yet.
+    fn look(&mut self) {
+        if self.gpu.is_none() {
+            self.gpu = find_gpu();
+        }
+        let cpu = r"\Processor Information(_Total)";
+        let pdh = &self.pdh;
+        let add = |slot: &mut Option<PDH_HCOUNTER>, path: &str| {
+            if slot.is_none() {
+                *slot = pdh.add(path);
+            }
+        };
+        add(&mut self.util, &format!(r"{cpu}\% Processor Utility"));
+        add(&mut self.freq, &format!(r"{cpu}\Processor Frequency"));
+        add(&mut self.perf, &format!(r"{cpu}\% Processor Performance"));
+        add(&mut self.power, r"\Energy Meter(rapl_package0_pkg)\Power");
+        if self.acpi_temp {
+            add(&mut self.temp, r"\Thermal Zone Information(\_TZ.THRM)\Temperature");
+        }
+        if self.gpu.is_some() {
+            add(&mut self.engines, r"\GPU Engine(*)\Utilization Percentage");
+            add(&mut self.memory, r"\GPU Adapter Memory(*)\Dedicated Usage");
+        }
+        add(&mut self.disk_read, r"\PhysicalDisk(_Total)\Disk Read Bytes/sec");
+        add(&mut self.disk_write, r"\PhysicalDisk(_Total)\Disk Write Bytes/sec");
+        add(&mut self.disk_idle, r"\PhysicalDisk(*)\% Idle Time");
+    }
+
     fn sample(&mut self) -> Readings {
         let _time = crate::log::stage("sensors");
+        if self.again.due(Instant::now()) {
+            self.look();
+        }
         self.pdh.collect();
         let (cpu_fan, gpu_fan) = self.asus.poll(true).unwrap_or_default();
         let mut r = Readings {
@@ -527,6 +559,14 @@ impl Inner {
         r.temp_needs_admin = r.cpu_temp.is_none() && !crate::elevated();
         r
     }
+}
+
+/// The reading of a `Reopening`, after its line is logged.
+fn logged<T>((value, line): (Option<T>, Option<String>)) -> Option<T> {
+    if let Some(line) = line {
+        crate::log::write(&line);
+    }
+    value
 }
 
 // ---- Bounded device calls ----
@@ -700,13 +740,14 @@ mod tests {
         assert_eq!(hung.poll(true), None, "hung: hidden");
         assert!(t.elapsed() < ms(2000), "poll must not wait for the device");
         // a healthy one answers, and keeps answering
-        let mut ok = Probe::spawn(ms(500), ms(500), Duration::ZERO, || || 7u32);
+        // (generous: a new thread can start late while other tests load drivers)
+        let mut ok = Probe::spawn(ms(10_000), ms(10_000), Duration::ZERO, || || 7u32);
         ok.poll(true);
-        ok.wait(ms(500));
+        ok.wait(ms(10_000));
         assert_eq!(ok.poll(true), Some(7));
         // a call that takes too long gives up
         assert_eq!(bounded(ms(50), || std::thread::sleep(Duration::from_secs(5))), None);
-        assert_eq!(bounded(ms(500), || 3), Some(3));
+        assert_eq!(bounded(ms(10_000), || 3), Some(3));
     }
 
     #[test]
@@ -734,9 +775,11 @@ mod tests {
     #[test]
     #[ignore = "wakes the NVIDIA GPU; run by hand"]
     fn nvml_reads_the_real_gpu() {
-        let mut r = Readings::default();
-        Nvml::load().expect("NVML").sample(&mut r);
-        println!("{r:?}");
-        assert!(r.gpu_temp.is_some() && r.gpu_watts.is_some() && r.gpu_ghz.is_some());
+        // twice: dropping one shuts NVML down, and it must start again
+        for _ in 0..2 {
+            let (temp, ghz, watts) = Nvml::load().expect("NVML").sample().expect("readings");
+            println!("{temp:?} {ghz:?} {watts:?}");
+            assert!(temp.is_some() && watts.is_some() && ghz.is_some());
+        }
     }
 }

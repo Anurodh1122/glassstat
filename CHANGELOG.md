@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.4 (2027-01-01)
+- CPU temperature was missing on any PC with Windows Sandbox, virtualisation security or Hyper-V on:
+  GlassStat took Windows for a virtual machine.
+- GPU readings, fan speed and frame rate are retried the same way.
+- A graphics card or Windows counter that is not there at the start is looked for again later.
+- CPU temperature: a sensor that fails to open, or stops answering, is opened again, after 30 seconds and then less often,
+  instead of staying blank until a restart. The log says which step failed.
+
 ## 0.6.3 (2026-12-24)
 - The glass stays live behind full screen videos and games. It no longer turns into a dark box (which also
   restarted the strip over and over). This uses the GPU while you play.
