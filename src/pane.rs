@@ -1208,9 +1208,8 @@ pub fn run(
     shot: Option<PathBuf>,
     unlock: Option<HANDLE>,
 ) -> bool {
-    let font = std::env::var_os("windir")
-        .map(|w| PathBuf::from(w).join(r"Fonts\seguisb.ttf"))
-        .and_then(|p| std::fs::read(p).ok())
+    let font = std::fs::read(crate::install::windows_folder().join(r"Fonts\seguisb.ttf"))
+        .ok()
         .and_then(|b| fontdue::Font::from_bytes(b, fontdue::FontSettings::default()).ok());
     let (Some(font), Ok(events)) = (font, EventLoop::<Wake>::with_user_event().build()) else {
         return false;
@@ -1275,7 +1274,7 @@ pub fn run(
         pending: None,
         proxy: events.create_proxy(),
         shot: shot.map(|p| (None, p)),
-        dump_at: std::env::var_os("GLASSSTAT_DUMP").map(|f| (Instant::now() + Duration::from_millis(6500), f.into())),
+        dump_at: crate::test_path("GLASSSTAT_DUMP").map(|f| (Instant::now() + Duration::from_millis(6500), f)),
     };
     app.follow_dock();
     let watched = app.shot.is_none();

@@ -79,9 +79,14 @@ begin
   Result := not CheckForMutexes('{#MutexName}');
 end;
 
+var
+  Upgrade: Boolean;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   Result := '';
+  // before the files are copied: an upgrade keeps "Start with Windows" as it was
+  Upgrade := FileExists(ExpandConstant('{app}\{#ExeName}'));
   if not CloseApp then
     Result := 'GlassStat is still running. Quit it from its tray icon, then run Setup again.';
 end;
@@ -89,9 +94,12 @@ end;
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   Code: Integer;
+  Params: String;
 begin
   if CurStep <> ssPostInstall then exit;
-  if not Exec(ExpandConstant('{app}\{#ExeName}'), '--setup-done "' + RemoveBackslashUnlessRoot(ExpandConstant('{src}')) + '"',
+  Params := '--setup-done "' + RemoveBackslashUnlessRoot(ExpandConstant('{src}')) + '"';
+  if Upgrade then Params := Params + ' --upgrade';
+  if not Exec(ExpandConstant('{app}\{#ExeName}'), Params,
        '', SW_HIDE, ewWaitUntilTerminated, Code) or (Code <> 0) then
     SuppressibleMsgBox('Installed, but the startup task could not be created. Start GlassStat from the Start menu.',
       mbInformation, MB_OK, IDOK);
