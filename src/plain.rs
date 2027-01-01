@@ -118,6 +118,15 @@ unsafe fn paint(hwnd: HWND, app: &App) {
     }
 }
 
+/// Where the strip goes in the window order; None leaves it where it is, so
+/// that it does not push itself over a menu or a popup.
+fn stacking(topmost: bool, dragging: bool, in_the_way: bool) -> Option<HWND> {
+    if !topmost {
+        return Some(HWND_NOTOPMOST);
+    }
+    crate::pane::raises(topmost, dragging, in_the_way).then_some(HWND_TOPMOST)
+}
+
 /// Opacity, click-through and stacking from the settings; size from the text.
 fn fit(hwnd: HWND, app: &mut App) {
     unsafe {
@@ -150,8 +159,9 @@ fn fit(hwnd: HWND, app: &mut App) {
         rescale(app, dpi * f64::from(size));
         (w, h) = draw(app, dc, false);
         ReleaseDC(Some(hwnd), dc);
-        let above = if app.settings.topmost { HWND_TOPMOST } else { HWND_NOTOPMOST };
-        let _ = SetWindowPos(hwnd, Some(above), 0, 0, w, h, SWP_NOMOVE | SWP_NOACTIVATE);
+        let above = stacking(app.settings.topmost, app.dragging, crate::pane::popup_open());
+        let keep = if above.is_none() { SWP_NOZORDER } else { SET_WINDOW_POS_FLAGS(0) };
+        let _ = SetWindowPos(hwnd, above, 0, 0, w, h, SWP_NOMOVE | SWP_NOACTIVATE | keep);
         if !app.dragging
             && let Some(work) = work
         {
@@ -369,4 +379,17 @@ pub fn run(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_plain_strip_is_not_raised_over_a_menu_or_popup() {
+        assert_eq!(stacking(true, false, false), Some(HWND_TOPMOST));
+        assert_eq!(stacking(true, false, true), None);
+        assert_eq!(stacking(true, true, false), None);
+        assert_eq!(stacking(false, false, true), Some(HWND_NOTOPMOST));
+    }
 }

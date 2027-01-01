@@ -221,6 +221,14 @@ struct Press {
     moving: bool,
 }
 
+/// Screens changed with the button down: the list read at the press is out of
+/// date, and a drag must not go to a screen that is gone.
+fn reread(press: &mut Option<Press>, screens: impl FnOnce() -> Vec<Monitor>) {
+    if let Some(press) = press {
+        press.screens = screens();
+    }
+}
+
 /// Shortest time between two drag steps: about one refresh at 144 Hz. Mouse
 /// moves come far more often, and each step draws a frame.
 const STEP: Duration = Duration::from_millis(6);
@@ -714,9 +722,7 @@ impl App {
 
     fn stay_on_top(&self) {
         let Some(hwnd) = self.pane.as_ref().and_then(|p| live::hwnd(&p.window)) else { return };
-        let menu = unsafe { FindWindowW(w!("#32768"), None).is_ok_and(|m| IsWindowVisible(m).as_bool()) };
-        let in_the_way = menu || snip::active() || passing_window(&front_class());
-        if self.settings.on && raises(self.settings.topmost, self.dragging, in_the_way) {
+        if self.settings.on && raises(self.settings.topmost, self.dragging, popup_open()) {
             let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
             let _ = unsafe { SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags) };
         }
@@ -793,7 +799,7 @@ impl App {
         let _busy = Busy::start(); // asks the graphics driver
         let s = &self.settings;
         let (x, y) = graphics::spot(s.x, s.y, s.saved.as_ref(), &placement::monitors());
-        let wanted = graphics::driver_at(s.graphics, x, y);
+        let wanted = graphics::wanted_at(s.graphics, x, y);
         let loaded = std::env::var("VK_LOADER_DRIVERS_SELECT").unwrap_or_default();
         if graphics::needs_restart(wanted, &loaded) && crate::restart() {
             self.picked(el, Action::Restart);
@@ -866,6 +872,7 @@ impl ApplicationHandler<Wake> for App {
                 }
             }
             Wake::Displays => {
+                reread(&mut self.press, placement::monitors);
                 self.follow_screen(el);
                 if let Some(p) = &mut self.pane {
                     p.capture = None;
@@ -1101,7 +1108,14 @@ fn desktop_reachable() -> bool {
     }
 }
 
-fn raises(topmost: bool, dragging: bool, in_the_way: bool) -> bool {
+/// A menu, a screen clipping or one of Windows' popups is up: something the
+/// strip must not cover. Also asked by the plain strip.
+pub(crate) fn popup_open() -> bool {
+    let menu = unsafe { FindWindowW(w!("#32768"), None).is_ok_and(|m| IsWindowVisible(m).as_bool()) };
+    menu || snip::active() || passing_window(&front_class())
+}
+
+pub(crate) fn raises(topmost: bool, dragging: bool, in_the_way: bool) -> bool {
     topmost && !dragging && !in_the_way
 }
 
@@ -1323,6 +1337,16 @@ mod tests {
     fn the_strip_is_raised_only_when_asked_and_not_over_a_menu() {
         assert!(super::raises(true, false, false));
         assert!(!super::raises(false, false, false) && !super::raises(true, true, false) && !super::raises(true, false, true));
+    }
+
+    #[test]
+    fn a_screen_change_mid_drag_rereads_the_screens() {
+        let screen = |name: &str| Monitor { name: name.into(), work: [0, 0, 800, 600], scale: 1.0, primary: true };
+        let grab = Grab::new((0, 0), [0, 0, 10, 10]);
+        let mut press = Some(Press { cursor: (0, 0), grab, screens: vec![screen("a"), screen("gone")], moving: true });
+        reread(&mut press, || vec![screen("a")]);
+        assert_eq!(press.unwrap().screens, vec![screen("a")]);
+        reread(&mut None, || panic!("read with no press"));
     }
 
     #[test]

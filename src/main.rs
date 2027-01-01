@@ -91,6 +91,10 @@ pub fn restart() -> bool {
     replacement().is_ok_and(|mut c| c.env_remove("GLASSSTAT_PLAIN").spawn().is_ok())
 }
 
+/// How long `--replace` waits for the old copy to leave: if it gives up first,
+/// no strip is left.
+const REPLACE_WAIT_MS: u64 = 15_000;
+
 /// The single-instance mutex of this copy.
 static SINGLE: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
@@ -185,7 +189,7 @@ fn main() {
         let replace = args.get(1).is_some_and(|a| a == "--replace");
         let mut mutex = CreateMutexW(None, true, &object_name("glassstat-single"));
         // the copy being replaced needs a moment to leave
-        for _ in 0..50 {
+        for _ in 0..REPLACE_WAIT_MS / 100 {
             if !replace || GetLastError() != ERROR_ALREADY_EXISTS {
                 break;
             }
@@ -255,6 +259,11 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn a_replacing_copy_waits_for_a_slow_old_one() {
+        assert!(REPLACE_WAIT_MS >= 15_000);
+    }
 
     #[test]
     fn a_stuck_copy_gives_up_its_name() {
