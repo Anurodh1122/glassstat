@@ -1236,7 +1236,8 @@ pub fn run(
         std::thread::sleep(Duration::from_millis(200));
         // off, the tick goes on (a second launch is heard by it) but reads nothing
         let mut read = || if crate::tray::shown() { sampler.sample() } else { Readings::default() };
-        while proxy.send_event(Wake::Readings(read())).is_ok() {
+        // locked or display off: nothing is read or drawn
+        while crate::glass::live::away() || proxy.send_event(Wake::Readings(read())).is_ok() {
             std::thread::sleep(Duration::from_millis(u64::from(interval)));
         }
     });
