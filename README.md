@@ -63,7 +63,7 @@ network; battery; up time. CPU temperature and FPS need administrator rights, an
 The setup program needs [Inno Setup](https://jrsoftware.org/isinfo.php) 6.3 or newer and PowerShell 7:
 
     pwsh installer/notices.ps1
-    iscc /DAppVersion=0.6.2 installer/glassstat.iss
+    iscc /DAppVersion=0.6.4 installer/glassstat.iss
 
 The tests need a real graphics card and desktop.
 
