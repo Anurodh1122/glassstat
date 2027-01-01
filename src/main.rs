@@ -35,10 +35,18 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, w};
 
 pub fn settings_path() -> PathBuf {
-    std::env::var_os("GLASSSTAT_SETTINGS").map_or_else(
-        install::settings_path,
-        PathBuf::from,
-    )
+    test_path("GLASSSTAT_SETTINGS").unwrap_or_else(install::settings_path)
+}
+
+/// A file the tests redirect by a variable. The elevated installed copy does
+/// not: any program of the user could set it and have that file written.
+pub fn test_path(name: &str) -> Option<PathBuf> {
+    let value = std::env::var_os(name)?;
+    trusted(value, elevated() && install::installed())
+}
+
+fn trusted(value: std::ffi::OsString, protected: bool) -> Option<PathBuf> {
+    (!protected).then(|| PathBuf::from(value))
 }
 
 pub fn load() -> Settings {
@@ -47,7 +55,7 @@ pub fn load() -> Settings {
 
 /// A copy with redirected settings (a test) is its own single instance.
 fn object_name(base: &str) -> HSTRING {
-    let test = std::env::var_os("GLASSSTAT_SETTINGS").is_some();
+    let test = test_path("GLASSSTAT_SETTINGS").is_some();
     HSTRING::from(if test { format!("{base}-test") } else { base.to_string() })
 }
 
@@ -170,7 +178,8 @@ fn main() {
     }
     match args.get(1).map(String::as_str) {
         Some("--setup-done") => {
-            std::process::exit(i32::from(!install::setup_done(args.get(2).map(String::as_str))))
+            let upgrade = args.get(3).is_some_and(|a| a == "--upgrade");
+            std::process::exit(i32::from(!install::setup_done(args.get(2).map(String::as_str), upgrade)))
         }
         Some("--setup-remove") => return install::setup_remove(),
         None if install::hand_over_to_task() => return,
@@ -244,6 +253,12 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_elevated_installed_copy_ignores_redirected_files() {
+        assert_eq!(trusted(r"C:\x.ini".into(), true), None);
+        assert_eq!(trusted(r"C:\x.ini".into(), false), Some(PathBuf::from(r"C:\x.ini")));
+    }
     /// An unquoted YAML value ending in ':' makes GitHub reject the whole file.
     #[test]
     fn the_release_workflow_has_no_unquoted_trailing_colon() {

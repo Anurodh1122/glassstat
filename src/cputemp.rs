@@ -80,9 +80,7 @@ impl CpuTemp {
     /// Fails without PawnIO or without rights; the reason goes to the log.
     pub fn open() -> Result<Self, String> {
         // the installed library only, by full path
-        let dll = std::env::var_os("ProgramFiles")
-            .map(|p| std::path::PathBuf::from(p).join(r"PawnIO\PawnIOLib.dll"))
-            .ok_or("no Program Files folder")?;
+        let dll = crate::install::program_files().join(r"PawnIO\PawnIOLib.dll");
         unsafe {
             let library = LoadLibraryExW(
                 &HSTRING::from(dll.as_os_str()),
