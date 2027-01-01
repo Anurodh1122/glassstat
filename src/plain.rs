@@ -215,6 +215,10 @@ fn refresh(hwnd: HWND) {
             app.sampler.sample();
             return;
         }
+        if crate::glass::live::away() {
+            return;
+            return;
+        }
         app.readings = app.sampler.sample();
         fit(hwnd, app);
     });

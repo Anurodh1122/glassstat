@@ -239,6 +239,57 @@ impl Rates {
     }
 }
 
+/// The screens capture can read (rotated ones are left out); None until listed.
+static CAPTURED: Mutex<Option<Vec<Rect>>> = Mutex::new(None);
+
+fn captured() -> MutexGuard<'static, Option<Vec<Rect>>> {
+    CAPTURED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The region is on no screen that capture reads: only GDI can show it.
+fn uncaptured(screens: Option<&[Rect]>, at: (i32, i32), size: (i32, i32)) -> bool {
+    screens.is_some_and(|s| best_screen(s, at, size).is_none())
+}
+
+/// Why nobody can see the strip, as bits; 0: it can be seen.
+static AWAY: AtomicU8 = AtomicU8::new(0);
+pub const LOCKED: u8 = 1;
+pub const DISPLAY_OFF: u8 = 2;
+
+pub fn away() -> bool {
+    AWAY.load(Ordering::SeqCst) != 0
+}
+
+/// Capture and sampling stop while any reason holds.
+pub fn set_away(why: u8, on: bool) {
+    if on {
+        AWAY.fetch_or(why, Ordering::SeqCst);
+    } else {
+        AWAY.fetch_and(!why, Ordering::SeqCst);
+    }
+    // under the lock, so the worker cannot miss it between looking and sleeping
+    let _slots = slots();
+    SHARED.signal.notify_all();
+}
+
+/// Whether the capture thread has nothing to do.
+fn rests(away: bool, reading: bool) -> bool {
+    away || !reading
+}
+
+/// How long to wait for a frame, in ms. Longer than 10 only with one screen
+/// open and nothing pending; a request made meanwhile waits that long at most.
+/// `due`: time until the next look-again read.
+fn frame_wait(open: usize, pending: bool, due: Duration) -> u32 {
+    if open != 1 || pending {
+        return 10;
+    }
+    due.as_millis().clamp(10, 50) as u32
+}
+
+/// A read with no change reported is made this often.
+const LOOK_AGAIN: Duration = Duration::from_millis(400);
+
 static AFRESH: AtomicBool = AtomicBool::new(false);
 
 /// Read the whole screen again, whatever Windows reported as changed.
@@ -1022,7 +1073,9 @@ fn worker() {
         // (a drag pauses the strip and takes a whole-screen picture at its
         // start and on each screen it crosses: reopening every output for
         // that cost a UI-thread wait of up to 250 ms and churned the drivers)
-        if !slots().iter().any(|s| !s.paused) {
+        // (the first start still has to find out whether duplication works)
+        let resting = |slots: &[Slot]| rests(away() && SHARED.state.load(Ordering::SeqCst) != STARTING, slots.iter().any(|s| !s.paused));
+        if resting(&slots()) {
             at_step(0);
             if SHARED.state.load(Ordering::SeqCst) == STARTING {
                 SHARED.state.store(RUNNING, Ordering::SeqCst);
@@ -1030,9 +1083,10 @@ fn worker() {
             }
             let idle = Instant::now();
             let mut guard = slots();
-            while !guard.iter().any(|s| !s.paused) {
+            while resting(&guard) {
                 let open = desktops.iter().any(Option::is_some);
-                if open && !keep_desktops(idle.elapsed()) {
+                // away: let go at once, so the graphics card can sleep
+                if open && (away() || !keep_desktops(idle.elapsed())) {
                     desktops.iter_mut().for_each(|d| *d = None);
                     readers.clear();
                 }
@@ -1062,6 +1116,8 @@ fn worker() {
             };
             desktops.resize_with(screens.len(), || None);
             failed = vec![None; screens.len()];
+            *captured() = factory.is_some().then(|| screens.iter().map(|o| o.rect).collect());
+            SHARED.signal.notify_all();
         }
         let open = |i: usize| unsafe {
             let o: &Output = &screens[i];
@@ -1115,7 +1171,17 @@ fn worker() {
         // wait on the first open one only; the others are looked at in passing
         let mut new = vec![false; screens.len()];
         let mut lost = false;
-        let mut wait = 10;
+        let (mut pending, mut due) = (false, LOOK_AGAIN);
+        for s in slots().iter().filter(|s| !s.paused && best_screen(&rects, s.at, s.size).is_some()) {
+            match readers.iter().find(|r| r.id == s.id) {
+                Some(r) if !s.want && !r.owed && r.done == Some(s.at) && r.staged == s.size => {
+                    due = due.min(LOOK_AGAIN.saturating_sub(r.read_at.elapsed()));
+                }
+                _ => pending = true,
+            }
+        }
+        pending |= desktops.iter().flatten().any(|d| d.waiting.is_some());
+        let mut wait = frame_wait(desktops.iter().flatten().count(), pending, due);
         if AFRESH.swap(false, Ordering::SeqCst) {
             desktops.iter_mut().flatten().for_each(Desktop::reopen);
         }
@@ -1172,7 +1238,7 @@ fn worker() {
                 // a window that starts or stops hiding from capture may leave no
                 // change behind it in the list, and the last read may be black
                 // there: look again now and then (only a difference is passed on)
-                let due = r.read_at.elapsed() > Duration::from_millis(400);
+                let due = r.read_at.elapsed() > LOOK_AGAIN;
                 let called = s.want || moved || touched || r.owed || due;
                 if !called {
                     continue;
@@ -1298,7 +1364,11 @@ impl Gdi {
             let screen = GetDC(None);
             let memory = CreateCompatibleDC(Some(screen));
             let mut bits = std::ptr::null_mut();
-            let bitmap = CreateDIBSection(Some(screen), &info, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
+            let Ok(bitmap) = CreateDIBSection(Some(screen), &info, DIB_RGB_COLORS, &mut bits, None, 0) else {
+                let _ = DeleteDC(memory);
+                ReleaseDC(None, screen);
+                return None;
+            };
             SelectObject(memory, bitmap.into());
             Some(Self { screen, memory, bitmap, bits: bits.cast() })
         }
@@ -1446,17 +1516,29 @@ impl Capture {
             s.fresh = false;
             s.since = None;
         }
-        if force {
+        let off_capture = |x, y| uncaptured(captured().as_deref(), (x, y), (self.width, self.height));
+        // away, the capture thread sleeps: a forced read must not wait for it
+        if force && !away() {
             let until = Instant::now() + Duration::from_millis(250);
             loop {
                 let s = &guard[i];
                 let now = Instant::now();
-                if (s.fresh && s.filled_at == (x, y)) || now >= until || SHARED.state.load(Ordering::SeqCst) != RUNNING {
+                if (s.fresh && s.filled_at == (x, y)) || off_capture(x, y) || now >= until || SHARED.state.load(Ordering::SeqCst) != RUNNING {
                     break;
                 }
                 guard = SHARED.signal.wait_timeout(guard, until - now).unwrap_or_else(|e| e.into_inner()).0;
             }
         }
+        // a rotated screen: GDI for this one, which is not a stuck capture
+        if off_capture(x, y) || (force && away()) {
+            drop(guard);
+            if self.gdi.is_none() {
+                self.gdi = Gdi::new(self.width, self.height);
+            }
+            return if self.grab_gdi(x, y, bgra, force) { Got::Ram } else { Got::Nothing };
+        }
+        // what GDI last showed is not what is on the glass any more
+        self.last.clear();
         let s = &mut guard[i];
         if !s.fresh || s.filled_at != (x, y) {
             return Got::Nothing;
@@ -1545,6 +1627,42 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_strip_on_a_screen_capture_skips_goes_to_gdi() {
+        let listed = [[0, 0, 1920, 1080]];
+        assert!(uncaptured(Some(&listed), (2000, 500), (600, 100)));
+        assert!(uncaptured(Some(&[]), (0, 0), (600, 100)));
+        assert!(!uncaptured(Some(&listed), (1800, 500), (600, 100)));
+        assert!(!uncaptured(None, (2000, 500), (600, 100)));
+    }
+
+    #[test]
+    fn a_failed_gdi_capture_leaves_no_device_context() {
+        use windows::Win32::System::Threading::{GR_GDIOBJECTS, GetCurrentProcess, GetGuiResources};
+        let count = || unsafe { GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) };
+        let before = count();
+        for _ in 0..500 {
+            assert!(Gdi::new(0, 0).is_none());
+        }
+        // other tests make a few objects meanwhile; a leak makes hundreds
+        assert!(count() < before + 200, "{before} -> {}", count());
+    }
+
+    #[test]
+    fn capture_rests_while_away() {
+        assert!(rests(true, true) && rests(false, false) && !rests(false, true));
+    }
+
+    #[test]
+    fn a_still_screen_is_waited_on_longer_only_with_nothing_pending() {
+        let ms = Duration::from_millis;
+        assert_eq!(frame_wait(1, false, ms(400)), 50);
+        assert_eq!(frame_wait(1, false, ms(20)), 20); // the look-again is not put off
+        assert_eq!(frame_wait(1, false, ms(0)), 10);
+        assert_eq!(frame_wait(1, true, ms(400)), 10);
+        assert_eq!(frame_wait(2, false, ms(400)), 10); // the second screen is polled
+    }
 
     #[test]
     fn a_failed_duplication_is_tried_again_but_not_for_ever() {
