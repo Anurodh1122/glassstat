@@ -1113,7 +1113,8 @@ fn desktop_reachable() -> bool {
 /// strip must not cover. Also asked by the plain strip.
 pub(crate) fn popup_open() -> bool {
     let menu = unsafe { FindWindowW(w!("#32768"), None).is_ok_and(|m| IsWindowVisible(m).as_bool()) };
-    menu || snip::active() || passing_window(&front_class())
+    // the plain strip has no key hook to say so: look at what is in front too
+    menu || snip::active() || snip::snipping_in_front() || passing_window(&front_class())
 }
 
 pub(crate) fn raises(topmost: bool, dragging: bool, in_the_way: bool) -> bool {
@@ -1252,7 +1253,12 @@ pub fn run(
         // off, the tick goes on (a second launch is heard by it) but reads nothing
         let mut read = || if crate::tray::shown() { sampler.fresh() } else { sampler.sample() };
         // locked or display off: nothing is read or drawn
-        while crate::glass::live::away() || proxy.send_event(Wake::Readings(read())).is_ok() {
+        loop {
+            // still read while away: that is what closes the sources
+            let readings = read();
+            if !crate::glass::live::away() && proxy.send_event(Wake::Readings(readings)).is_err() {
+                break;
+            }
             std::thread::sleep(Duration::from_millis(u64::from(interval)));
         }
     });

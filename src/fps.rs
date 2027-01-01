@@ -20,7 +20,7 @@ fn session_name(test: bool, report: bool) -> String {
 
 /// This process's session name, ending in a nul.
 static SESSION: LazyLock<Vec<u16>> = LazyLock::new(|| {
-    let test = std::env::var_os("GLASSSTAT_SETTINGS").is_some();
+    let test = crate::test_path("GLASSSTAT_SETTINGS").is_some();
     let report = std::env::args_os().nth(1).is_some_and(|a| a == "--report");
     session_name(test, report).encode_utf16().chain([0]).collect()
 });

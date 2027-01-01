@@ -7,6 +7,17 @@
 - A graphics card or Windows counter that is not there at the start is looked for again later.
 - CPU temperature: a sensor that fails to open, or stops answering, is opened again, after 30 seconds and then less often,
   instead of staying blank until a restart. The log says which step failed.
+- Alt+PrtScn and Win+PrtScn work as usual again, and plain PrtScn copies the screen where Windows is set to.
+  The strip may be missing from such pictures.
+- The plain strip stays under menus, popups and the snip overlay.
+- Only the readings on show are read. Reading and capture pause while the PC is locked or the display is off.
+- Turning off "Start with Windows" keeps the administrator rights, and an upgrade keeps your choice.
+- With administrator rights, folders and output files no longer come from environment variables.
+- A rotated screen no longer stalls or restarts the strip.
+- Network speed no longer spikes after a reconnect, and some Ryzen X and Threadripper chips no longer read high.
+- The log keeps one older file, has dates, and is no longer flooded with "compositor took" lines.
+- Smaller fixes: screens unplugged mid-drag, replacing a slow old copy, Intel with another graphics card,
+  a small leak.
 
 ## 0.6.3 (2026-12-24)
 - The glass stays live behind full screen videos and games. It no longer turns into a dark box (which also

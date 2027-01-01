@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Dwm::DwmFlush;
-use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+use windows::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegGetValueW};
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
@@ -89,10 +89,28 @@ fn decide(
     }
 }
 
-/// The setting "Use the Print screen key to open screen capture". Windows 11
-/// has it on until it is changed, so no value means on.
-fn setting_on(value: Option<u32>) -> bool {
-    value != Some(0)
+/// The setting "Use the Print screen key to open screen capture". With no
+/// value it is on from Windows 11 22H2 (build 22621), off before.
+fn setting_on(value: Option<u32>, build: u32) -> bool {
+    value.map_or(build >= 22621, |v| v != 0)
+}
+
+fn windows_build() -> u32 {
+    let mut text = [0u16; 16];
+    let mut size = size_of_val(&text) as u32;
+    let read = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"),
+            w!("CurrentBuildNumber"),
+            RRF_RT_REG_SZ,
+            None,
+            Some(text.as_mut_ptr().cast()),
+            Some(&raw mut size),
+        )
+    };
+    let digits = String::from_utf16_lossy(&text);
+    read.is_ok().then(|| digits.trim_end_matches('\0').parse().ok()).flatten().unwrap_or(0)
 }
 
 fn print_screen_snips() -> bool {
@@ -109,7 +127,7 @@ fn print_screen_snips() -> bool {
             Some(&raw mut size),
         )
     };
-    setting_on(read.is_ok().then_some(value))
+    setting_on(read.is_ok().then_some(value), windows_build())
 }
 
 fn down(key: i32) -> bool {
@@ -236,7 +254,7 @@ pub fn install(strip: HWND) {
     });
 }
 
-fn snipping_in_front() -> bool {
+pub(crate) fn snipping_in_front() -> bool {
     let mut name = [0u16; 520];
     let mut len = name.len() as u32;
     unsafe {
@@ -341,9 +359,10 @@ mod tests {
 
     #[test]
     fn print_screen_opens_snipping_unless_switched_off() {
-        assert!(setting_on(None));
-        assert!(setting_on(Some(1)));
-        assert!(!setting_on(Some(0)));
+        assert!(setting_on(None, 22631));
+        assert!(!setting_on(None, 19045), "Windows 10 copies the screen");
+        assert!(setting_on(Some(1), 19045));
+        assert!(!setting_on(Some(0), 22631));
     }
 
     #[test]

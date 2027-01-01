@@ -210,12 +210,9 @@ fn refresh(hwnd: HWND) {
             (app.settings.click_through, app.settings.on) = (false, true);
             save(app);
         }
-        if !app.settings.on {
+        if !app.settings.on || crate::glass::live::away() {
             // reads nothing; lets the sensor thread close its sources
             app.sampler.sample();
-            return;
-        }
-        if crate::glass::live::away() {
             return;
         }
         app.readings = app.sampler.sample();

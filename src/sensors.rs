@@ -78,6 +78,11 @@ pub fn want(s: &Settings) {
     WANTED.store(wanted(s), Ordering::SeqCst);
 }
 
+/// Nothing is wanted while nobody can see the strip.
+fn effective(mask: u32, away: bool) -> u32 {
+    if away { 0 } else { mask }
+}
+
 /// The sources behind a `wanted` mask.
 #[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Needs {
@@ -601,7 +606,7 @@ impl Inner {
 
     fn sample(&mut self) -> Readings {
         let _time = crate::log::stage("sensors");
-        let mask = WANTED.load(Ordering::SeqCst);
+        let mask = effective(WANTED.load(Ordering::SeqCst), crate::glass::live::away());
         let need = Needs::of(mask);
         if need != self.need {
             self.update(need);
@@ -971,6 +976,12 @@ mod tests {
         s.on = false;
         assert_eq!(wanted(&s), 0);
         assert_eq!(Needs::of(wanted(&s)), Needs::default());
+    }
+
+    #[test]
+    fn nothing_is_kept_open_while_away() {
+        assert_eq!(effective(0b101, true), 0);
+        assert_eq!(effective(0b101, false), 0b101);
     }
 
     #[test]

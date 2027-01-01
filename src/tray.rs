@@ -124,8 +124,8 @@ fn data(hwnd: HWND) -> NOTIFYICONDATAW {
 // declared here: the windows crate's feature for it is not switched on
 windows::core::link!("wtsapi32.dll" "system" fn WTSRegisterSessionNotification(hwnd: HWND, flags: u32) -> i32);
 
-/// GUID_CONSOLE_DISPLAY_STATE: 0 off, 1 on, 2 dimmed.
-const DISPLAY_STATE: GUID = GUID::from_u128(0x6fe69556_704a_47a0_8f24_c28d936fda47);
+/// GUID_SESSION_DISPLAY_STATUS (this session, not the PC's own screen): 0 off, 1 on, 2 dimmed.
+const DISPLAY_STATE: GUID = GUID::from_u128(0x2b84c20e_ad23_4ddf_93db_05ffbd7efca5);
 
 /// What a message says about whether anyone can see the strip.
 fn away_change(msg: u32, wp: usize, display: Option<u8>) -> Option<(u8, bool)> {
@@ -225,7 +225,7 @@ pub fn spawn(picked: impl Fn() + Send + Sync + 'static) {
         SHOWN.store(settings.on, Ordering::SeqCst);
         let _ = Shell_NotifyIconW(NIM_ADD, &data(hwnd));
         // a test copy must not take the shortcut from the real one
-        if std::env::var_os("GLASSSTAT_SETTINGS").is_none()
+        if crate::test_path("GLASSSTAT_SETTINGS").is_none()
             && let Some((mods, key)) = parse_hotkey(&settings.hotkey)
         {
             let mods = windows::Win32::UI::Input::KeyboardAndMouse::HOT_KEY_MODIFIERS(mods) | MOD_NOREPEAT;

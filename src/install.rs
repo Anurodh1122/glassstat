@@ -129,8 +129,8 @@ fn ok(program: &str, args: &[&str]) -> bool {
     run(program, args).is_some_and(|o| o.success())
 }
 
-/// The logon task as XML; None if there is none.
-fn task_query() -> Option<Vec<u8>> {
+/// The logon task as XML; None if there is none, Err if that cannot be told.
+fn task_query() -> Result<Option<Vec<u8>>, ()> {
     let mut child = Command::new(system_folder().join("schtasks.exe"))
         .args(["/query", "/tn", NAME, "/xml"])
         .creation_flags(NO_WINDOW)
@@ -138,15 +138,18 @@ fn task_query() -> Option<Vec<u8>> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .ok()?;
+        .map_err(|_| ())?;
     // read while waiting: a full pipe would stall it
-    let mut out = child.stdout.take()?;
+    let mut out = child.stdout.take().ok_or(())?;
     let reader = std::thread::spawn(move || {
         let mut bytes = Vec::new();
         std::io::Read::read_to_end(&mut out, &mut bytes).map(|_| bytes)
     });
-    wait_limited(child, LIMIT).filter(|s| s.success())?;
-    reader.join().ok()?.ok()
+    // no answer in time is not "no task"
+    if !wait_limited(child, LIMIT).ok_or(())?.success() {
+        return Ok(None);
+    }
+    reader.join().map_err(|_| ())?.map(Some).map_err(|_| ())
 }
 
 /// Whether that XML starts the task at sign-in, in one byte a letter or two.
@@ -198,7 +201,7 @@ fn create_task(exe: &Path, at_logon: bool) -> bool {
 
 /// Whether Windows starts the strip at sign-in.
 pub fn starts_with_windows() -> bool {
-    task_query().is_some_and(|x| has_logon_trigger(&x)) || ok("reg.exe", &["query", RUN, "/v", NAME])
+    task_query().ok().flatten().is_some_and(|x| has_logon_trigger(&x)) || ok("reg.exe", &["query", RUN, "/v", NAME])
 }
 
 /// What "Start with Windows" changes: the task's sign-in trigger, and the
@@ -206,7 +209,8 @@ pub fn starts_with_windows() -> bool {
 /// kept either way: a normal launch gets its rights through it.
 fn startup_change(on: bool, installed: bool, elevated: bool, task: bool) -> (Option<bool>, Option<bool>) {
     match (installed, on) {
-        (true, true) => (elevated.then_some(true), None),
+        // without rights the task cannot be changed: its own entry then
+        (true, true) => if elevated { (Some(true), None) } else { (None, Some(true)) },
         (true, false) => (elevated.then_some(false), Some(false)),
         (false, true) => (None, Some(true)),
         (false, false) => ((elevated && task).then_some(false), Some(false)),
@@ -218,7 +222,7 @@ fn startup_change(on: bool, installed: bool, elevated: bool, task: bool) -> (Opt
 pub fn set_start_with_windows(on: bool) {
     let Ok(exe) = std::env::current_exe() else { return };
     let (installed, elevated) = (installed(), crate::elevated());
-    let task = !installed && elevated && task_query().is_some();
+    let task = !installed && elevated && task_query().ok().flatten().is_some();
     let (at_logon, entry) = startup_change(on, installed, elevated, task);
     if let Some(at_logon) = at_logon {
         // a portable copy leaves the task pointing at the installed one
@@ -262,8 +266,8 @@ fn remove_old() {
 /// Whether the task a setup makes starts at sign-in: as the one there does.
 /// Without one, a new install does; an upgrade only if the startup list had it
 /// (before 0.6.4 unticking deleted the task).
-fn keeps_choice(task: Option<bool>, upgrade: bool, entry: bool) -> bool {
-    task.unwrap_or(!upgrade || entry)
+fn keeps_choice(task: Result<Option<bool>, ()>, upgrade: bool, entry: bool) -> bool {
+    task.map_or(true, |t| t.unwrap_or(!upgrade || entry))
 }
 
 /// `--setup-done <folder the setup was run from> [--upgrade]`: run by the setup, as
@@ -288,7 +292,7 @@ pub fn setup_done(run_from: Option<&str>, upgrade: bool) -> bool {
     }
     // read before anything below takes the old choice away
     let at_logon = keeps_choice(
-        task_query().map(|x| has_logon_trigger(&x)),
+        task_query().map(|t| t.map(|x| has_logon_trigger(&x))),
         upgrade,
         ok("reg.exe", &["query", RUN, "/v", NAME]),
     );
@@ -397,7 +401,7 @@ mod tests {
         // (on, installed, elevated, task there) -> (task trigger, Run entry)
         assert_eq!(startup_change(false, true, true, true), (Some(false), Some(false)));
         assert_eq!(startup_change(true, true, true, true), (Some(true), None));
-        assert_eq!(startup_change(true, true, false, true), (None, None));
+        assert_eq!(startup_change(true, true, false, true), (None, Some(true)));
         assert_eq!(startup_change(false, true, false, true), (None, Some(false)));
         assert_eq!(startup_change(true, false, false, false), (None, Some(true)));
         assert_eq!(startup_change(false, false, true, true), (Some(false), Some(false)));
@@ -406,12 +410,16 @@ mod tests {
 
     #[test]
     fn an_upgrade_keeps_the_autostart_choice() {
-        assert!(keeps_choice(None, false, false));
-        assert!(keeps_choice(Some(true), true, false));
-        assert!(!keeps_choice(Some(false), true, false));
-        assert!(!keeps_choice(None, true, false));
-        assert!(keeps_choice(None, true, true));
-        assert!(include_str!("../installer/glassstat.iss").contains("--upgrade"));
+        assert!(keeps_choice(Ok(None), false, false));
+        assert!(keeps_choice(Err(()), true, false), "a slow schtasks");
+        assert!(keeps_choice(Ok(Some(true)), true, false));
+        assert!(!keeps_choice(Ok(Some(false)), true, false));
+        assert!(!keeps_choice(Ok(None), true, false));
+        assert!(keeps_choice(Ok(None), true, true));
+        let iss = include_str!("../installer/glassstat.iss");
+        assert!(iss.contains("--upgrade"));
+        // `"D:\"` would swallow what follows it
+        assert!(iss.contains("AddBackslash(ExpandConstant('{src}')) + '.\"'"));
     }
 
     #[test]

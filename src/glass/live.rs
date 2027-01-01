@@ -246,9 +246,11 @@ fn captured() -> MutexGuard<'static, Option<Vec<Rect>>> {
     CAPTURED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The region is on no screen that capture reads: only GDI can show it.
+/// The strip (the middle of the region, which has a margin) is on no screen that
+/// capture reads: only GDI can show it.
 fn uncaptured(screens: Option<&[Rect]>, at: (i32, i32), size: (i32, i32)) -> bool {
-    screens.is_some_and(|s| best_screen(s, at, size).is_none())
+    let (x, y) = (at.0 + size.0 / 2, at.1 + size.1 / 2);
+    screens.is_some_and(|s| !s.iter().any(|r| x >= r[0] && x < r[2] && y >= r[1] && y < r[3]))
 }
 
 /// Why nobody can see the strip, as bits; 0: it can be seen.
@@ -1633,7 +1635,9 @@ mod tests {
         let listed = [[0, 0, 1920, 1080]];
         assert!(uncaptured(Some(&listed), (2000, 500), (600, 100)));
         assert!(uncaptured(Some(&[]), (0, 0), (600, 100)));
-        assert!(!uncaptured(Some(&listed), (1800, 500), (600, 100)));
+        assert!(!uncaptured(Some(&listed), (1500, 500), (600, 100)));
+        // on a skipped screen, its margin reaching onto a listed one
+        assert!(uncaptured(Some(&listed), (1830, 500), (600, 100)));
         assert!(!uncaptured(None, (2000, 500), (600, 100)));
     }
 

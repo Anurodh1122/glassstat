@@ -97,7 +97,7 @@ var
   Params: String;
 begin
   if CurStep <> ssPostInstall then exit;
-  Params := '--setup-done "' + RemoveBackslashUnlessRoot(ExpandConstant('{src}')) + '"';
+  Params := '--setup-done "' + AddBackslash(ExpandConstant('{src}')) + '."';
   if Upgrade then Params := Params + ' --upgrade';
   if not Exec(ExpandConstant('{app}\{#ExeName}'), Params,
        '', SW_HIDE, ewWaitUntilTerminated, Code) or (Code <> 0) then
