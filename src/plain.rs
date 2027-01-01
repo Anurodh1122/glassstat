@@ -185,6 +185,7 @@ fn fit(hwnd: HWND, app: &mut App) {
             }
         }
         crate::tray::set_shown(app.settings.on);
+        crate::sensors::want(&app.settings);
         let _ = ShowWindow(hwnd, if app.settings.on { SW_SHOWNOACTIVATE } else { SW_HIDE });
         let _ = InvalidateRect(Some(hwnd), None, false);
     }
@@ -210,6 +211,8 @@ fn refresh(hwnd: HWND) {
             save(app);
         }
         if !app.settings.on {
+            // reads nothing; lets the sensor thread close its sources
+            app.sampler.sample();
             return;
         }
         app.readings = app.sampler.sample();
@@ -337,6 +340,7 @@ pub fn run(
         let dpi = f64::from(GetDpiForWindow(hwnd)) / 96.0;
         let scale = dpi * f64::from(settings.size);
         let font = font(scale);
+        crate::sensors::want(&settings);
         let Some(sampler) = Sampler::new(settings.acpi_temp) else { return Ok(()) };
         let interval = settings.interval_ms;
         APP.set(Some(App {

@@ -3,14 +3,27 @@
 //! rights (or the Performance Log Users group). Nothing is injected.
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Instant;
 
 use windows::Win32::System::Diagnostics::Etw::*;
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
-use windows::core::{GUID, PCWSTR, PWSTR, w};
+use windows::core::{GUID, PCWSTR, PWSTR};
 
-const SESSION: PCWSTR = w!("glassstat-fps");
+/// A session is shared by name, and starting one ends the other: a test copy
+/// (redirected settings) and `--report` have their own.
+fn session_name(test: bool, report: bool) -> String {
+    let test = if test { "-test" } else { "" };
+    let report = if report { "-report" } else { "" };
+    format!("glassstat-fps{test}{report}")
+}
+
+/// This process's session name, ending in a nul.
+static SESSION: LazyLock<Vec<u16>> = LazyLock::new(|| {
+    let test = std::env::var_os("GLASSSTAT_SETTINGS").is_some();
+    let report = std::env::args_os().nth(1).is_some_and(|a| a == "--report");
+    session_name(test, report).encode_utf16().chain([0]).collect()
+});
 const DXGI: GUID = GUID::from_u128(0xca11c036_0102_4a2d_a6ad_f03cfed5d3c9);
 const D3D9: GUID = GUID::from_u128(0x783aca0a_790e_4d7f_8451_aa850511c6b9);
 
@@ -60,7 +73,7 @@ pub fn stop() {
     unsafe {
         let _ = ControlTraceW(
             CONTROLTRACE_HANDLE::default(),
-            SESSION,
+            PCWSTR(SESSION.as_ptr()),
             &mut x.p,
             EVENT_TRACE_CONTROL_STOP,
         );
@@ -80,7 +93,7 @@ impl Fps {
         let mut x = properties();
         let mut session = CONTROLTRACE_HANDLE::default();
         unsafe {
-            let status = StartTraceW(&mut session, SESSION, &mut x.p).0;
+            let status = StartTraceW(&mut session, PCWSTR(SESSION.as_ptr()), &mut x.p).0;
             if status != 0 {
                 return Err(format!("the trace did not start: {status}"));
             }
@@ -103,7 +116,7 @@ impl Fps {
         let running = Arc::new(AtomicBool::new(true));
         let ended = running.clone();
         std::thread::spawn(move || unsafe {
-            let mut name: Vec<u16> = "glassstat-fps\0".encode_utf16().collect();
+            let mut name: Vec<u16> = SESSION.clone();
             let mut log = EVENT_TRACE_LOGFILEW {
                 LoggerName: PWSTR(name.as_mut_ptr()),
                 ..Default::default()
@@ -166,6 +179,15 @@ fn rate(frames: u32, seconds: f64) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_and_report_copies_have_their_own_session() {
+        assert_eq!(session_name(false, false), "glassstat-fps");
+        assert_eq!(session_name(true, false), "glassstat-fps-test");
+        assert_eq!(session_name(false, true), "glassstat-fps-report");
+        // it fits behind the properties
+        assert!(session_name(true, true).len() < 64);
+    }
 
     #[test]
     fn only_present_start_counts() {

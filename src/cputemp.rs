@@ -59,6 +59,36 @@ type Execute = unsafe extern "system" fn(
 
 type Close = unsafe extern "system" fn(*mut c_void) -> i32;
 
+/// How far above the die some parts report Tctl (the table in Linux's k10temp).
+fn tctl_offset(brand: &str) -> f64 {
+    [
+        ("AMD Ryzen 5 1600X", 20.0),
+        ("AMD Ryzen 7 1700X", 20.0),
+        ("AMD Ryzen 7 1800X", 20.0),
+        ("AMD Ryzen 7 2700X", 10.0),
+        ("AMD Ryzen Threadripper 19", 27.0),
+        ("AMD Ryzen Threadripper 29", 27.0),
+    ]
+    .iter()
+    .find(|(name, _)| brand.contains(name))
+    .map_or(0.0, |p| p.1)
+}
+
+/// The CPU's name as CPUID gives it.
+fn brand() -> String {
+    use std::arch::x86_64::__cpuid;
+    if __cpuid(0x8000_0000).eax < 0x8000_0004 {
+        return String::new();
+    }
+    let bytes: Vec<u8> = (0x8000_0002..=0x8000_0004)
+        .flat_map(|leaf| {
+            let r = __cpuid(leaf);
+            [r.eax, r.ebx, r.ecx, r.edx].map(u32::to_le_bytes).concat()
+        })
+        .collect();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
 pub struct CpuTemp {
     handle: *mut c_void,
     execute: Execute,
@@ -133,7 +163,9 @@ impl CpuTemp {
             if status < 0 || got != 1 {
                 return Err(format!("sensor read failed: 0x{status:08X}"));
             }
-            decode(out as u32).ok_or_else(|| "sensor value out of range".into())
+            decode(out as u32)
+                .map(|tctl| tctl - tctl_offset(&brand()))
+                .ok_or_else(|| "sensor value out of range".into())
         }
     }
 }
@@ -172,6 +204,23 @@ mod tests {
         assert!(virtual_machine(hv, 0x4000_000C, || 0), "a Hyper-V guest");
         assert!(virtual_machine(b"VMwareVMware", 0x4000_0010, || u32::MAX));
         assert!(virtual_machine(hv, 0x4000_0001, || u32::MAX), "no leaf 3");
+    }
+
+    #[test]
+    fn x_parts_have_their_tctl_offset_taken_off() {
+        for (brand, off) in [
+            ("AMD Ryzen 5 1600X Six-Core Processor", 20.0),
+            ("AMD Ryzen 7 1700X Eight-Core Processor", 20.0),
+            ("AMD Ryzen 7 1800X Eight-Core Processor", 20.0),
+            ("AMD Ryzen 7 2700X Eight-Core Processor", 10.0),
+            ("AMD Ryzen Threadripper 1950X 16-Core Processor", 27.0),
+            ("AMD Ryzen Threadripper 2990WX 32-Core Processor", 27.0),
+            ("AMD Ryzen 7 1700 Eight-Core Processor", 0.0),
+            ("AMD Ryzen 7 4800H with Radeon Graphics", 0.0),
+            ("AMD Ryzen Threadripper 3970X 32-Core Processor", 0.0),
+        ] {
+            assert_eq!(tctl_offset(brand), off, "{brand}");
+        }
     }
 
     #[test]
