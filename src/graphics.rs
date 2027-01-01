@@ -7,6 +7,7 @@ use windows::Win32::Graphics::Gdi::{
 
 pub const NVIDIA: u32 = 0x10DE;
 pub const AMD: u32 = 0x1002;
+const INTEL: u32 = 0x8086;
 
 /// (name in the settings file, menu label)
 pub const CHOICES: [(&str, &str); 3] = [("auto", "Auto"), ("amd", "AMD"), ("nvidia", "NVIDIA")];
@@ -32,6 +33,13 @@ pub fn driver(choice: usize, screen: Option<u32>, present: &[u32]) -> Option<&'s
         Some(NVIDIA) => Some("*nv*"),
         _ => None,
     }
+}
+
+/// What a running copy should have loaded for a screen driven by `screen`:
+/// `driver`'s answer, but any driver ("") on an Intel screen, so that a copy
+/// still drawing on another GPU hands over. None: nothing to change.
+pub fn wanted(choice: usize, screen: Option<u32>, present: &[u32]) -> Option<&'static str> {
+    driver(choice, screen, present).or((screen == Some(INTEL)).then_some(""))
 }
 
 /// PCI vendors of the adapters here, and of the one driving this monitor.
@@ -65,6 +73,13 @@ pub fn driver_at(choice: usize, x: i32, y: i32) -> Option<&'static str> {
     let monitor = unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTOPRIMARY) };
     let (screen, present) = vendors(monitor);
     driver(choice, screen, &present)
+}
+
+/// `wanted` for the screen holding this point.
+pub fn wanted_at(choice: usize, x: i32, y: i32) -> Option<&'static str> {
+    let monitor = unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTOPRIMARY) };
+    let (screen, present) = vendors(monitor);
+    wanted(choice, screen, &present)
 }
 
 /// The point whose screen picks the GPU. The saved screen's middle when there
@@ -178,6 +193,17 @@ mod tests {
         let (x, y) = spot(1902, 10, Some(&saved), &screens);
         assert!((1920..6016).contains(&x) && (0..2120).contains(&y));
         assert_eq!(spot(5, 6, None, &screens), (5, 6));
+    }
+
+    #[test]
+    fn going_back_to_an_intel_screen_leaves_the_other_gpu() {
+        let both = [INTEL, NVIDIA];
+        assert!(needs_restart(wanted(AUTO, Some(INTEL), &both), "*nv*"));
+        // the new copy loads any driver, and stays
+        assert!(!needs_restart(wanted(AUTO, Some(INTEL), &both), ""));
+        // a forced GPU stays, and an unknown screen asks for nothing
+        assert!(!needs_restart(wanted(2, Some(INTEL), &both), "*nv*"));
+        assert!(!needs_restart(wanted(AUTO, None, &both), "*nv*"));
     }
 
     #[test]
